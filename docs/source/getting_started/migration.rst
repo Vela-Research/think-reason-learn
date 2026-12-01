@@ -114,6 +114,7 @@ Reasoned Rule Mining
 =============================================================  =============================================================================
 ``config=RRMConfig(...)``                                      ``ensemble_size``, ``use_harsh``, ``harsh_level``, ``beta``, ``random_state``
 ``ensemble_confidence_threshold`` (0.80)                       ``harsh_gate`` (0.8): samples at or above it get the harsh pass
+harsh pass always on                                           ``use_harsh=False`` by default; ``use_harsh=True`` runs it
 other ``RRMConfig`` fields (filters, floors, grids)            removed; one logistic regression calibrates both stages
 token log probabilities                                        probabilities from decision models or the ensemble's votes
 ``policy``, ``rules``                                          ``policy_``, ``mined_rules_``

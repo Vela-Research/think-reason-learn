@@ -1,9 +1,10 @@
-"""Reasoned Rule Mining offline: mining, calibration, the cascade, the contract."""
+"""Reasoned Rule Mining offline: mining, rule questions, calibration, the cascade."""
 
 from __future__ import annotations
 
 import re
 from functools import partial
+from pathlib import Path
 
 import pytest
 
@@ -23,6 +24,8 @@ LABELS = ["YES" if "engineer" in f else "NO" for f in FOUNDERS]
 def write(request: GenerateRequest) -> str | dict[str, object]:
     if request.schema is None:
         return "YES when the founder is an engineer; otherwise NO."
+    if "conditions" in request.schema.model_fields:
+        return {"conditions": CONDITIONS}
     label = re.search(r"True class: (\w+)", request.prompt)
     assert label is not None
     return {
@@ -31,9 +34,29 @@ def write(request: GenerateRequest) -> str | dict[str, object]:
     }
 
 
+CONDITIONS: list[dict[str, object]] = [
+    {"condition": "The founder is an engineer", "outcome": "YES", "merged": 6},
+    {"condition": "The founder had an exit", "outcome": "YES", "merged": 3},
+    {"condition": " the founder is an engineer ", "outcome": "YES", "merged": 1},
+    {"condition": "  ", "outcome": "NO", "merged": 1},
+    {"condition": "The founder is a chef", "outcome": "NO", "merged": 2},
+]
+"""What the writer merges the mined rules into: one repeat and one blank among them."""
+
+ENGINEER, EXIT, CHEF = (
+    "Is this true of the sample? The founder is an engineer",
+    "Is this true of the sample? The founder had an exit",
+    "Is this true of the sample? The founder is a chef",
+)
+
+
 def judge(sample: str, question: Question) -> float:
     if question.text.startswith("Re-examine"):
         return 0.9 if "exit" in sample else 0.2
+    if question.text == EXIT:
+        return 0.9 if "exit" in sample else 0.1
+    if question.text == CHEF:
+        return 0.9 if "chef" in sample else 0.1
     return 0.97 if "engineer" in sample else 0.05
 
 
@@ -71,7 +94,7 @@ def test_calibrates_on_samples_the_miner_never_saw(
     mined = {
         line.removeprefix("Sample:\n")
         for c in writer.calls
-        if c.schema is not None
+        if c.schema is not None and "rule" in c.schema.model_fields
         for line in [(c.prompt or "").split("\n\n")[1]]
     }
     judged = {c.sample for c in answerer.calls}
@@ -84,35 +107,39 @@ def test_only_confident_samples_get_the_harsh_look() -> None:
         FakeLLM(answer=judge, kind="decision"),
     )
     with fake_llms(writer=FakeLLM(generate=write), judge=first, harsh=harsh):
-        rule_mining(harsh_answerer="fake:harsh").fit(FOUNDERS, LABELS)
+        rule_mining(use_harsh=True, harsh_answerer="fake:harsh").fit(FOUNDERS, LABELS)
     reviewed = {c.sample for c in harsh.calls}
     assert reviewed and all("engineer" in (s or "") for s in reviewed)
     assert not any(c.questions[0].startswith("Re-examine") for c in first.calls)
 
 
-def test_no_harsh_look_when_off(fakes: tuple[FakeLLM, FakeLLM]) -> None:
+def test_no_harsh_look_unless_asked(fakes: tuple[FakeLLM, FakeLLM]) -> None:
     _, answerer = fakes
-    rule_mining(use_harsh=False).fit(FOUNDERS, LABELS)
-    assert not any(c.questions[0].startswith("Re-examine") for c in answerer.calls)
+    model = rule_mining().fit(FOUNDERS, LABELS)
+    assert not any(
+        q.startswith("Re-examine") for c in answerer.calls for q in c.questions
+    )
+    assert model.harsh_share_ == 0
 
 
 def test_reasoning_answerers_vote_in_an_ensemble() -> None:
     voter = FakeLLM(answer=lambda s, q: "YES" if "engineer" in s else "NO")
     with fake_llms(writer=FakeLLM(generate=write), judge=voter):
-        rule_mining(ensemble_size=3, use_harsh=False).fit(FOUNDERS, LABELS)
+        rule_mining(ensemble_size=3, n_rule_questions=0).fit(FOUNDERS, LABELS)
     assert voter.n_calls == 3 * (len(FOUNDERS) - 12)
 
 
-def test_the_defaults_are_0_2s() -> None:
+def test_the_defaults() -> None:
     model = ReasonedRuleMining()
     assert (model.harsh_gate, model.harsh_level, model.beta) == (0.8, "strict", 0.5)
     assert (model.ensemble_size, model.random_state) == (3, 42)
+    assert (model.use_harsh, model.n_rule_questions) == (False, 30)
 
 
 def test_the_vote_question_carries_the_task(fakes: tuple[FakeLLM, FakeLLM]) -> None:
     _, answerer = fakes
-    rule_mining().fit(FOUNDERS, LABELS)
-    asked = {q for c in answerer.calls for q in c.questions}
+    rule_mining(use_harsh=True).fit(FOUNDERS, LABELS)
+    asked = {q for c in answerer.calls for q in c.questions} - {ENGINEER, EXIT, CHEF}
     assert asked and all(q.count("Task: Will the founder succeed?") == 1 for q in asked)
 
 
@@ -127,7 +154,7 @@ def test_rare_positives_still_calibrate_on_unmined_samples() -> None:
     mined = {
         (c.prompt or "").split("\n\n")[1].removeprefix("Sample:\n")
         for c in writer.calls
-        if c.schema
+        if c.schema and "rule" in c.schema.model_fields
     }
     judged = {c.sample for c in answerer.calls}
     assert {label for label, _ in model.mined_rules_} == {"YES", "NO"}
@@ -153,7 +180,7 @@ def test_an_unweighted_second_look_is_not_paid_for_at_predict(
     fakes: tuple[FakeLLM, FakeLLM],
 ) -> None:
     _, answerer = fakes
-    model = rule_mining().fit(FOUNDERS, LABELS)
+    model = rule_mining(use_harsh=True, n_rule_questions=0).fit(FOUNDERS, LABELS)
     model.combiner_ = type(model.combiner_)(
         model.combiner_.coef * [1, 0, 0], model.combiner_.intercept, model.threshold_
     )
@@ -186,7 +213,7 @@ def test_the_plan_covers_a_second_look_at_negatives() -> None:
         ),
         config_context(cache=False),
     ):
-        model = rule_mining()
+        model = rule_mining(use_harsh=True)
         planned = model.estimate_cost(FOUNDERS, labels).calls
         model.fit(FOUNDERS, labels)
     assert model.usage_.calls <= planned
@@ -197,3 +224,113 @@ def test_mining_every_sample_calibrates_on_all_without_warning(
 ) -> None:
     rule_mining(n_samples=None).fit(FOUNDERS, LABELS)
     assert "Too few" not in caplog.text
+
+
+def test_the_mined_rules_become_questions_weighed_beside_the_policy(
+    fakes: tuple[FakeLLM, FakeLLM],
+) -> None:
+    writer, answerer = fakes
+    model = rule_mining().fit(FOUNDERS, LABELS)
+    assert model.rule_questions_ == (ENGINEER, EXIT, CHEF)  # no repeat, no blank
+    merging = [
+        c for c in writer.calls if c.schema and "conditions" in c.schema.model_fields
+    ]
+    assert len(merging) == 1 and (merging[0].prompt or "").count("- [") == 12
+    assert len(model.combiner_.coef) == 3 + 3  # the cascade, then one per question
+    asked = {c.sample for c in answerer.calls if ENGINEER in c.questions}
+    assert len(asked) == len(FOUNDERS) - 12  # the samples the miner never saw
+    assert list(model.predict(["an engineer", "a chef"])) == ["YES", "NO"]
+
+
+def test_rule_questions_can_carry_what_the_policy_misses() -> None:
+    labels = [
+        "YES" if "exit" in f else "NO" for f in FOUNDERS
+    ]  # the policy rates "engineer"
+    with fake_llms(
+        writer=FakeLLM(generate=write), judge=FakeLLM(answer=judge, kind="decision")
+    ):
+        alone = rule_mining(n_rule_questions=0).fit(FOUNDERS, labels)
+        both = rule_mining().fit(FOUNDERS, labels)
+        cases = ["founder: engineer", "founder: engineer, exit"]
+        apart = both.predict_proba(cases)[:, 1]
+        together = alone.predict_proba(cases)[:, 1]
+    assert together[0] == together[1]  # the policy cannot tell them apart
+    assert apart[1] - apart[0] > 0.3  # the exit question can
+
+
+def test_at_most_n_rule_questions(fakes: tuple[FakeLLM, FakeLLM]) -> None:
+    model = rule_mining(n_rule_questions=2).fit(FOUNDERS, LABELS)
+    assert model.rule_questions_ == (ENGINEER, EXIT)
+
+
+def test_no_rule_questions_judges_under_the_policy_alone(
+    fakes: tuple[FakeLLM, FakeLLM],
+) -> None:
+    writer, answerer = fakes
+    model = rule_mining(n_rule_questions=0).fit(FOUNDERS, LABELS)
+    assert model.rule_questions_ == () and len(model.combiner_.coef) == 3
+    assert not any(
+        c.schema and "conditions" in c.schema.model_fields for c in writer.calls
+    )
+    assert all(len(c.questions) == 1 for c in answerer.calls)
+    assert answerer.n_calls == len(FOUNDERS) - 12
+
+
+def test_rule_questions_that_cannot_be_written_do_not_stop_the_fit(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def no_merge(request: GenerateRequest) -> str | dict[str, object] | None:
+        if request.schema and "conditions" in request.schema.model_fields:
+            return None
+        return write(request)
+
+    with fake_llms(
+        writer=FakeLLM(generate=no_merge), judge=FakeLLM(answer=judge, kind="decision")
+    ):
+        model = rule_mining().fit(FOUNDERS, LABELS)
+        assert list(model.predict(["an engineer", "a poet"])) == ["YES", "NO"]
+    assert model.rule_questions_ == () and "No rule questions" in caplog.text
+
+
+def test_the_plan_covers_the_rule_questions(fakes: tuple[FakeLLM, FakeLLM]) -> None:
+    with config_context(cache=False):
+        model = rule_mining()
+        planned = model.estimate_cost(FOUNDERS, LABELS).calls
+        model.fit(FOUNDERS, LABELS)
+        fitted = model.usage_.calls
+        assert fitted <= planned
+        assert (
+            planned
+            > rule_mining(n_rule_questions=0).estimate_cost(FOUNDERS, LABELS).calls
+        )
+        model.predict(FOUNDERS[:5])
+        assert model.usage_.calls - fitted <= model.estimate_cost(FOUNDERS[:5]).calls
+
+
+def test_saved_rule_questions_load_and_a_model_without_them_still_predicts(
+    fakes: tuple[FakeLLM, FakeLLM], tmp_path: Path
+) -> None:
+    model = rule_mining().fit(FOUNDERS, LABELS)
+    loaded = ReasonedRuleMining.load(model.save(tmp_path / "with"))
+    assert loaded.rule_questions_ == model.rule_questions_
+    cases = ["founder: engineer, exit", "founder: chef"]
+    assert list(loaded.predict_proba(cases)[:, 1]) == list(
+        model.predict_proba(cases)[:, 1]
+    )
+
+    before = rule_mining(n_rule_questions=0).fit(FOUNDERS, LABELS)
+    del before.rule_questions_  # as a model saved by 0.3, which had none
+    assert list(before.predict(["an engineer", "a poet"])) == ["YES", "NO"]
+
+
+def test_a_harsh_answerer_without_the_second_look_is_reported(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    harsh = FakeLLM(answer=judge, kind="decision")
+    with fake_llms(
+        writer=FakeLLM(generate=write),
+        judge=FakeLLM(answer=judge, kind="decision"),
+        harsh=harsh,
+    ):
+        rule_mining(harsh_answerer="fake:harsh").fit(FOUNDERS, LABELS)
+    assert harsh.n_calls == 0 and "harsh_answerer is not used" in caplog.text

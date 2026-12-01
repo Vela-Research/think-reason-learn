@@ -206,6 +206,13 @@ def _writer() -> FakeLLM:
             return {"rules": [f"Rule {next(ids)}." for _ in range(5)]}
         if "rule" in fields:
             return {"reasoning": "r", "rule": f"IF fact {next(ids)} THEN good"}
+        if "conditions" in fields:
+            return {
+                "conditions": [
+                    {"condition": f"Fact {next(ids)}.", "outcome": "good", "merged": 2}
+                    for _ in range(3)
+                ]
+            }
         return "Instructions."
 
     return FakeLLM(generate=write)

@@ -1,7 +1,8 @@
-"""Reasoned Rule Mining's prompts: mining, compiling, voting and the harsh review."""
+"""Reasoned Rule Mining's prompts: mining, compiling, merging, voting, harsh review."""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Final, Literal
 
 type HarshLevel = Literal["light", "moderate", "strict"]
@@ -17,6 +18,14 @@ You compile a decision policy for a classification task from rules mined from
 labelled samples. Merge the rules for each class into one clear, readable policy
 that a reader could apply to a new sample. Keep the conditions that recur, drop
 those tied to single samples, and reply with the policy only."""
+
+MERGE_INSTRUCTIONS: Final = """\
+You merge rules mined from labelled samples into a short list of distinct
+conditions for a classification task. Each condition can be checked on a single
+sample from its text alone, and is phrased so that the answer is yes or no.
+Merge rules that say the same thing, drop rules that restate the outcome, and
+keep the conditions that the most rules support. For each, give the condition,
+the class it points to, and how many of the rules it merges."""
 
 HARSH: Final[dict[HarshLevel, str]] = {
     "light": "Re-examine the sample with a balanced view of the evidence for and "
@@ -39,6 +48,20 @@ def compile_prompt(task: str, rules_by_class: dict[str, list[str]]) -> str:
         for label, rules in rules_by_class.items()
     )
     return f"Task: {task}\n\n{blocks}"
+
+
+def merge_prompt(task: str, rules: Sequence[tuple[str, str]], n: int) -> str:
+    """The prompt that merges the mined (class, rule) pairs into ``n`` conditions."""
+    listing = "\n".join(f"- [{label}] {rule}" for label, rule in rules)
+    return (
+        f"Task: {task}\n\nThese IF-THEN rules were each written from one labelled "
+        f"sample:\n{listing}\n\nMerge them into at most {n} distinct conditions."
+    )
+
+
+def rule_question(condition: str) -> str:
+    """The yes/no question that asks whether one merged condition holds."""
+    return f"Is this true of the sample? {condition}"
 
 
 def vote_question(task: str, policy: str) -> str:

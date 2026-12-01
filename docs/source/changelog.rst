@@ -1,10 +1,22 @@
 Changelog
 =========
 
-0.3.1
+0.4.0
 -----
-Fixes for decision models, the cost cap, cancelling a run, and Claude through OpenRouter.
+Reasoned Rule Mining asks rule questions, and fixes for decision models, the cost cap, cancelling a run and Claude
+through OpenRouter.
 
+- **Reasoned Rule Mining asks rule questions.** The generator merges the mined rules into at most
+  ``n_rule_questions=30`` yes/no conditions, in one more call. The answerer answers each one for every sample, and
+  the logistic regression weighs the answers beside its judgement under the policy. ``rule_questions_`` holds them.
+  The single policy question can rank samples weakly, because one answer has to carry every rule. The rule
+  questions cost one answering call more for each sample (more for a model that answers few questions a call).
+  ``n_rule_questions=0`` asks none, as before.
+- **Reasoned Rule Mining's harsh second look is off by default** (``use_harsh=False``; it was ``True``). It rarely
+  changes the ranking, and with few calibration samples it can take the weight from the first pass: one fit with 550
+  calibration samples fell from ROC AUC 0.66 to 0.51. ``use_harsh=True`` runs it as before, and ``harsh_answerer``
+  is only used with it (a warning says so when it is given without).
+- A Reasoned Rule Mining model saved by 0.3 loads and predicts as it did, with no rule questions.
 - ``max_cost_usd`` no longer stops a run that fits under it. Each call in flight holds its worst-case estimate of
   the cap, and many at once could hold all of it with nothing spent. A call that would fit but for what others hold
   now waits for them to finish and checks again. It is refused only when what is already spent plus its own estimate

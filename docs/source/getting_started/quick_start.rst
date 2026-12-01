@@ -45,7 +45,7 @@ The other models are called the same way (each answers with Jev unless told othe
 
    RRF(task=task, generator="openai:gpt-5-mini").fit(X, y)
    PolicyInduction(task=task, generator="anthropic:claude-sonnet-5-5").fit(X, y)
-   ReasonedRuleMining(task=task, generator="openai:gpt-5-mini", harsh_answerer="openai:gpt-5").fit(X, y)
+   ReasonedRuleMining(task=task, generator="openai:gpt-5-mini").fit(X, y)
 
 Choosing models
 ~~~~~~~~~~~~~~~

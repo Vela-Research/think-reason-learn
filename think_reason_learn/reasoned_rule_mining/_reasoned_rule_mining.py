@@ -5,13 +5,17 @@ LogProb Classification" (IEEE CSCloud 2025),
 https://vela.partners/research/reasoned-rule-mining.
 
 The generator reasons about labelled samples and states one IF-THEN rule per
-sample; the rules are compiled into one policy. To classify, the answerer judges
-each sample under the policy (an ensemble of draws for a reasoning model, one
-probability from a decision model). Samples it rates highly get a harsh second
-look, by a stronger model if you give one. A logistic regression, fitted on
-samples the miner never saw, calibrates and weighs both stages and its threshold
-maximises F0.5. The paper weighs token log probabilities; this library reads
-probabilities from decision models or vote shares instead, so any provider works.
+sample; the rules are compiled into one policy and merged into a few yes/no rule
+questions. To classify, the answerer judges each sample under the policy (an
+ensemble of draws for a reasoning model, one probability from a decision model)
+and answers each rule question. A logistic regression, fitted on samples the
+miner never saw, calibrates and weighs them and its threshold maximises F0.5.
+The paper weighs token log probabilities; this library reads probabilities from
+decision models or vote shares instead, so any provider works.
+
+Two things depart from the paper. The rule questions are this library's: the
+paper judges under the policy alone (``n_rule_questions=0``). And the paper's
+harsh second look at samples rated highly is off unless ``use_harsh=True``.
 """
 
 from __future__ import annotations
@@ -51,11 +55,14 @@ from think_reason_learn.llm import (
 
 from ._prompts import (
     COMPILE_INSTRUCTIONS,
+    MERGE_INSTRUCTIONS,
     MINING_INSTRUCTIONS,
     HarshLevel,
     compile_prompt,
     harsh_question,
+    merge_prompt,
     mining_prompt,
+    rule_question,
     vote_question,
 )
 
@@ -63,6 +70,10 @@ logger = logging.getLogger(__name__)
 
 _CLIP: Final = 1e-3
 """Probabilities are clipped to [_CLIP, 1 - _CLIP] before taking log-odds."""
+
+_CASCADE: Final = 3
+"""The cascade's features, before the rule questions' answers: the first pass,
+the second look, and whether it ran."""
 
 
 class ReasonedRuleMining(BinaryTRLClassifier):
@@ -80,9 +91,16 @@ class ReasonedRuleMining(BinaryTRLClassifier):
         n_samples: Labelled samples to mine rules from, balanced across
             classes; the rest calibrate the cascade. ``None`` mines every
             sample and calibrates on them too.
+        n_rule_questions: The most yes/no questions the generator merges the
+            mined rules into. The answerer answers each one for every sample,
+            and they are weighed beside its judgement under the policy. 0 asks
+            none and judges under the policy alone, as the paper and 0.3 do.
         ensemble_size: Judgements per sample by a reasoning answerer, averaged.
             A decision model gives a probability in one call.
-        use_harsh: Run the second look.
+        use_harsh: Give samples the first pass rates highly a harsh second
+            look, as the paper does. Off by default: it rarely changes the
+            ranking, and when few samples calibrate it, it can outweigh the
+            first pass.
         harsh_gate: First-pass probability at which a sample gets the second
             look: 0.2's 0.80; the paper uses 0.95.
         harsh_level: How severe the second look is.
@@ -101,8 +119,9 @@ class ReasonedRuleMining(BinaryTRLClassifier):
         *,
         harsh_answerer: Models | None = None,
         n_samples: int | None = 500,
+        n_rule_questions: int = 30,
         ensemble_size: int = 3,
-        use_harsh: bool = True,
+        use_harsh: bool = False,
         harsh_gate: float = 0.8,
         harsh_level: HarshLevel = "strict",
         beta: float = 0.5,
@@ -116,6 +135,7 @@ class ReasonedRuleMining(BinaryTRLClassifier):
         self.answerer = answerer
         self.harsh_answerer = harsh_answerer
         self.n_samples = n_samples
+        self.n_rule_questions = n_rule_questions
         self.ensemble_size = ensemble_size
         self.use_harsh = use_harsh
         self.harsh_gate = harsh_gate
@@ -129,6 +149,8 @@ class ReasonedRuleMining(BinaryTRLClassifier):
     harsh_level: HarshLevel
     mined_rules_: tuple[tuple[str, str], ...]
     policy_: str
+    rule_questions_: tuple[str, ...]
+    """The questions merged from the mined rules, in the order they are weighed."""
     combiner_: LinearCombiner
     harsh_share_: float
     """Share of the calibration samples that got the second look."""
@@ -140,8 +162,17 @@ class ReasonedRuleMining(BinaryTRLClassifier):
         writer = self._models("generator", "generate")
         self._models("answerer", "answer")  # fail before paying for mining
         self._harsh_models()
+        if self.n_rule_questions < 0:
+            raise ValueError("n_rule_questions must be 0 or more.")
+        if self.harsh_answerer is not None and not self.use_harsh:
+            logger.warning(
+                "harsh_answerer is not used: the second look is off. Pass "
+                "use_harsh=True to run it."
+            )
         self.mined_rules_ = await self._mine(texts, y, mined, writer, session)
-        self.policy_ = await self._compile(writer, session)
+        self.policy_, self.rule_questions_ = await asyncio.gather(
+            self._compile(writer, session), self._merge(writer, session)
+        )
         calibrate = self._calibration_samples(positive, mined)
         features = await self._features(
             take(texts, calibrate), session, harsh=self.use_harsh
@@ -167,10 +198,19 @@ class ReasonedRuleMining(BinaryTRLClassifier):
         positive = y == positive_index(classes, self.pos_label)
         calibrate = take(texts, self._calibration_samples(positive, mined))
         policy = GENERATE_OUTPUT_TOKENS  # the compiled policy is a whole reply
+        rules = len(mined) * QUESTION_TOKENS
+        merging = [estimate_generations(writer, rules)] if self.n_rule_questions else []
         return [
             estimate_generations(writer, mean_tokens(texts), calls=len(mined)),
-            estimate_generations(writer, len(mined) * QUESTION_TOKENS),
-            *self._judging_plan(calibrate, calibrate, policy, policy),
+            estimate_generations(writer, rules),
+            *merging,
+            *self._judging_plan(
+                calibrate,
+                calibrate,
+                policy,
+                policy,
+                [QUESTION_TOKENS] * self.n_rule_questions,
+            ),
         ]
 
     def _predict_plan(self, texts: list[str]) -> list[UsageRecord]:
@@ -180,6 +220,7 @@ class ReasonedRuleMining(BinaryTRLClassifier):
             texts[: round(len(texts) * share)],
             vote_question(task, self.policy_),
             harsh_question(task, self.policy_, self.harsh_level),
+            list(self._rule_questions()),
         )
 
     def _judging_plan(
@@ -188,11 +229,14 @@ class ReasonedRuleMining(BinaryTRLClassifier):
         promoted: Sequence[str],
         question: str | int,
         harsh: str | int,
+        rule_questions: Sequence[str | int],
     ) -> list[UsageRecord]:
         answerer = self._models("answerer", "answer")
         planned = [
             estimate_answers(answerer, texts, [question], times=self._draws(answerer))
         ]
+        if rule_questions:
+            planned.append(estimate_answers(answerer, texts, list(rule_questions)))
         if self.use_harsh and promoted:
             models = self._harsh_models()
             planned.append(
@@ -214,7 +258,7 @@ class ReasonedRuleMining(BinaryTRLClassifier):
 
     def _harsh_counts(self) -> bool:
         """Whether the second look carries weight; if not, it is not paid for."""
-        return self.use_harsh and bool(np.any(self.combiner_.coef[1:]))
+        return self.use_harsh and bool(np.any(self.combiner_.coef[1:_CASCADE]))
 
     def _mined_samples(
         self, y: Labels, rng: np.random.Generator
@@ -271,19 +315,50 @@ class ReasonedRuleMining(BinaryTRLClassifier):
             instructions=COMPILE_INSTRUCTIONS,
         )
 
+    async def _merge(
+        self, writer: tuple[Endpoint, ...], session: LLMSession
+    ) -> tuple[str, ...]:
+        """The mined rules as at most ``n_rule_questions`` yes/no questions.
+
+        None when ``n_rule_questions`` is 0, or when the generator merges the
+        rules into nothing usable: the policy then judges alone.
+        """
+        if not self.n_rule_questions:
+            return ()
+        try:
+            merged = await session.generate(
+                writer,
+                merge_prompt(self._task(), self.mined_rules_, self.n_rule_questions),
+                role="generator",
+                schema=_Merged,
+                instructions=MERGE_INSTRUCTIONS,
+            )
+        except NoOutputError as error:
+            logger.warning("No rule questions were written (%s).", error)
+            return ()
+        conditions: dict[str, str] = {}  # without blanks or repeats, ignoring case
+        for condition in (c.condition.strip() for c in merged.conditions):
+            if condition:
+                conditions.setdefault(" ".join(condition.lower().split()), condition)
+        if not conditions:
+            logger.warning("The generator merged the mined rules into no question.")
+        questions = map(rule_question, conditions.values())
+        return tuple(questions)[: self.n_rule_questions]
+
     async def _features(
         self, texts: Sequence[str], session: LLMSession, *, harsh: bool
     ) -> npt.NDArray[np.float64]:
-        """Log-odds of the first pass and of the second look, and whether it ran.
+        """The cascade's three features, then the answer to each rule question.
 
-        With ``harsh=False`` no sample gets the second look.
+        The cascade: log-odds of the first pass and of the second look, and
+        whether it ran. With ``harsh=False`` no sample gets the second look. A
+        rule question's answer is its probability of yes, 0 when unanswered.
         """
         task = self._task()
-        first = await self._judge(
-            self._models("answerer", "answer"),
-            vote_question(task, self.policy_),
-            texts,
-            session,
+        answerer = self._models("answerer", "answer")
+        first, answers = await asyncio.gather(
+            self._judge(answerer, vote_question(task, self.policy_), texts, session),
+            self._rule_answers(answerer, texts, session),
         )
         second = np.full(len(texts), 0.5)
         promoted = first >= self.harsh_gate if harsh else np.zeros(len(texts), bool)
@@ -298,8 +373,22 @@ class ReasonedRuleMining(BinaryTRLClassifier):
                 _logit(first),
                 np.where(promoted, _logit(second), 0.0),
                 promoted.astype(float),
+                answers,
             ]
         )
+
+    async def _rule_answers(
+        self, models: tuple[Endpoint, ...], texts: Sequence[str], session: LLMSession
+    ) -> npt.NDArray[np.float64]:
+        """Probability of yes for each sample (rows) and rule question (columns)."""
+        questions = self._rule_questions()
+        if not questions:
+            return np.empty((len(texts), 0))
+        return await yes_probabilities(session, models, texts, questions, missing=0.0)
+
+    def _rule_questions(self) -> tuple[str, ...]:
+        """The rule questions; none for a model saved before they existed."""
+        return getattr(self, "rule_questions_", ())
 
     async def _judge(
         self,
@@ -344,6 +433,7 @@ class ReasonedRuleMining(BinaryTRLClassifier):
     def _summary(self) -> Mapping[str, object]:
         return {
             "policy": self.policy_,
+            "rule_questions": list(self._rule_questions()),
             "mined_rules": [list(r) for r in self.mined_rules_],
             "threshold": self.threshold_,
         }
@@ -357,3 +447,13 @@ def _logit(p: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
 class _Mined(BaseModel):
     reasoning: str
     rule: str
+
+
+class _Condition(BaseModel):
+    condition: str
+    outcome: str
+    merged: int
+
+
+class _Merged(BaseModel):
+    conditions: list[_Condition]

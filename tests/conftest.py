@@ -83,6 +83,15 @@ _MODELS: dict[str, Make] = {
         cv=2,
         pos_label="good",
     ),
+    "rule-mining-questions": lambda: ReasonedRuleMining(
+        task="t",
+        generator=_WRITER,
+        answerer=_JUDGE,
+        n_samples=20,
+        n_rule_questions=3,
+        cv=2,
+        pos_label="good",
+    ),
     "gptree": lambda: GPTree(
         task="t", generator=_WRITER, answerer=_JUDGE, use_critic=True
     ),

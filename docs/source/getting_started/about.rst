@@ -28,7 +28,7 @@ Core algorithms
 - **Random Rule Forest (RRF)**: an ensemble of yes or no questions written by a language model.
 - **Policy Induction**: short policies learned from examples, which a model applies to new cases.
 - **Reasoned Rule Mining**: plain-language if-then rules mined from a model's reasoning, compiled into a policy and
-  merged into yes or no rule questions, weighed by a calibrated logistic regression.
+  judged by a calibrated logistic regression. It can also merge the rules into yes or no rule questions.
 - **Verifiable RL**: a learned policy decides which information to reveal next, or when to stop, and a classifier predicts from what it has seen.
 
 The papers behind these methods are on the `research page <https://thinkreasonlearn.com/research>`_.

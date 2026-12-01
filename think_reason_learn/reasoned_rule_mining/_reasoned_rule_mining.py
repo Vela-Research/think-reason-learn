@@ -1,21 +1,23 @@
-"""Reasoned Rule Mining: rules mined from reasoning, applied in a two-stage cascade.
+"""Reasoned Rule Mining: rules mined from reasoning, compiled into one policy.
 
 Preuveneers and Ihlamur, "Reasoned Rule Mining: Precision-Optimised Weighted
 LogProb Classification" (IEEE CSCloud 2025),
 https://vela.partners/research/reasoned-rule-mining.
 
 The generator reasons about labelled samples and states one IF-THEN rule per
-sample; the rules are compiled into one policy and merged into a few yes/no rule
-questions. To classify, the answerer judges each sample under the policy (an
-ensemble of draws for a reasoning model, one probability from a decision model)
-and answers each rule question. A logistic regression, fitted on samples the
-miner never saw, calibrates and weighs them and its threshold maximises F0.5.
-The paper weighs token log probabilities; this library reads probabilities from
+sample; the rules are compiled into one policy. To classify, the answerer judges
+each sample under the policy (an ensemble of draws for a reasoning model, one
+probability from a decision model). A logistic regression, fitted on samples the
+miner never saw, calibrates the judgement and its threshold maximises F0.5. The
+paper weighs token log probabilities; this library reads probabilities from
 decision models or vote shares instead, so any provider works.
 
-Two things depart from the paper. The rule questions are this library's: the
-paper judges under the policy alone (``n_rule_questions=0``). And the paper's
-harsh second look at samples rated highly is off unless ``use_harsh=True``.
+Two options, both off by default. ``use_harsh=True`` gives samples rated highly
+the paper's harsh second look, by a stronger model if you give one.
+``n_rule_questions`` is this library's addition, not the paper's: the generator
+also merges the mined rules into at most that many yes/no questions, the answerer
+answers each one, and the logistic regression weighs the answers beside the
+judgement under the policy.
 """
 
 from __future__ import annotations
@@ -92,9 +94,13 @@ class ReasonedRuleMining(BinaryTRLClassifier):
             classes; the rest calibrate the cascade. ``None`` mines every
             sample and calibrates on them too.
         n_rule_questions: The most yes/no questions the generator merges the
-            mined rules into. The answerer answers each one for every sample,
-            and they are weighed beside its judgement under the policy. 0 asks
-            none and judges under the policy alone, as the paper and 0.3 do.
+            mined rules into; 30 is a reasonable number. The answerer answers
+            each one for every sample, and they are weighed beside its
+            judgement under the policy. That costs one more writing call for a
+            fit and one more answering call for each sample, and it brings the
+            model closer to ``RRF``, which also weighs answers to written
+            questions. The default, 0, asks none and judges under the policy
+            alone.
         ensemble_size: Judgements per sample by a reasoning answerer, averaged.
             A decision model gives a probability in one call.
         use_harsh: Give samples the first pass rates highly a harsh second
@@ -119,7 +125,7 @@ class ReasonedRuleMining(BinaryTRLClassifier):
         *,
         harsh_answerer: Models | None = None,
         n_samples: int | None = 500,
-        n_rule_questions: int = 30,
+        n_rule_questions: int = 0,
         ensemble_size: int = 3,
         use_harsh: bool = False,
         harsh_gate: float = 0.8,

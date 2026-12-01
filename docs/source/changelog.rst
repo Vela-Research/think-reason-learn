@@ -1,6 +1,15 @@
 Changelog
 =========
 
+Unreleased
+----------
+- **Reasoned Rule Mining's rule questions are off by default** (``n_rule_questions=0``; 0.4.0 set 30). They are
+  this library's addition to the paper's method, they cost one more answering call for each sample, and they bring
+  the model closer to RRF. ``n_rule_questions=30`` asks them as 0.4.0 does. In three runs with Jev, each fitted on
+  600 samples with 50 mined, they changed ROC AUC on held-out samples from 0.658 to 0.684 (VCBench founders), from
+  0.759 to 0.764 (Reddit AITA, no difference: the 95% interval is -0.007 to +0.016) and from 0.540 to 0.691
+  (Community Notes, 95% interval +0.107 to +0.195). A model saved by 0.4.0 keeps its rule questions.
+
 0.4.0
 -----
 Reasoned Rule Mining asks rule questions, and fixes for decision models, the cost cap, cancelling a run and Claude

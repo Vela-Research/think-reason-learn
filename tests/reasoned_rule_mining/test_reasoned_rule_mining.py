@@ -70,6 +70,9 @@ rule_mining = partial(
 )
 
 
+with_questions = partial(rule_mining, n_rule_questions=30)
+
+
 @pytest.fixture
 def scripted() -> tuple[FakeLLM, FakeLLM]:
     return FakeLLM(generate=write), FakeLLM(answer=judge, kind="decision")
@@ -133,7 +136,7 @@ def test_the_defaults() -> None:
     model = ReasonedRuleMining()
     assert (model.harsh_gate, model.harsh_level, model.beta) == (0.8, "strict", 0.5)
     assert (model.ensemble_size, model.random_state) == (3, 42)
-    assert (model.use_harsh, model.n_rule_questions) == (False, 30)
+    assert (model.use_harsh, model.n_rule_questions) == (False, 0)
 
 
 def test_the_vote_question_carries_the_task(fakes: tuple[FakeLLM, FakeLLM]) -> None:
@@ -230,7 +233,7 @@ def test_the_mined_rules_become_questions_weighed_beside_the_policy(
     fakes: tuple[FakeLLM, FakeLLM],
 ) -> None:
     writer, answerer = fakes
-    model = rule_mining().fit(FOUNDERS, LABELS)
+    model = with_questions().fit(FOUNDERS, LABELS)
     assert model.rule_questions_ == (ENGINEER, EXIT, CHEF)  # no repeat, no blank
     merging = [
         c for c in writer.calls if c.schema and "conditions" in c.schema.model_fields
@@ -249,8 +252,8 @@ def test_rule_questions_can_carry_what_the_policy_misses() -> None:
     with fake_llms(
         writer=FakeLLM(generate=write), judge=FakeLLM(answer=judge, kind="decision")
     ):
-        alone = rule_mining(n_rule_questions=0).fit(FOUNDERS, labels)
-        both = rule_mining().fit(FOUNDERS, labels)
+        alone = rule_mining().fit(FOUNDERS, labels)
+        both = with_questions().fit(FOUNDERS, labels)
         cases = ["founder: engineer", "founder: engineer, exit"]
         apart = both.predict_proba(cases)[:, 1]
         together = alone.predict_proba(cases)[:, 1]
@@ -263,11 +266,11 @@ def test_at_most_n_rule_questions(fakes: tuple[FakeLLM, FakeLLM]) -> None:
     assert model.rule_questions_ == (ENGINEER, EXIT)
 
 
-def test_no_rule_questions_judges_under_the_policy_alone(
+def test_by_default_it_judges_under_the_policy_alone(
     fakes: tuple[FakeLLM, FakeLLM],
 ) -> None:
     writer, answerer = fakes
-    model = rule_mining(n_rule_questions=0).fit(FOUNDERS, LABELS)
+    model = rule_mining().fit(FOUNDERS, LABELS)
     assert model.rule_questions_ == () and len(model.combiner_.coef) == 3
     assert not any(
         c.schema and "conditions" in c.schema.model_fields for c in writer.calls
@@ -287,14 +290,14 @@ def test_rule_questions_that_cannot_be_written_do_not_stop_the_fit(
     with fake_llms(
         writer=FakeLLM(generate=no_merge), judge=FakeLLM(answer=judge, kind="decision")
     ):
-        model = rule_mining().fit(FOUNDERS, LABELS)
+        model = with_questions().fit(FOUNDERS, LABELS)
         assert list(model.predict(["an engineer", "a poet"])) == ["YES", "NO"]
     assert model.rule_questions_ == () and "No rule questions" in caplog.text
 
 
 def test_the_plan_covers_the_rule_questions(fakes: tuple[FakeLLM, FakeLLM]) -> None:
     with config_context(cache=False):
-        model = rule_mining()
+        model = with_questions()
         planned = model.estimate_cost(FOUNDERS, LABELS).calls
         model.fit(FOUNDERS, LABELS)
         fitted = model.usage_.calls
@@ -310,7 +313,7 @@ def test_the_plan_covers_the_rule_questions(fakes: tuple[FakeLLM, FakeLLM]) -> N
 def test_saved_rule_questions_load_and_a_model_without_them_still_predicts(
     fakes: tuple[FakeLLM, FakeLLM], tmp_path: Path
 ) -> None:
-    model = rule_mining().fit(FOUNDERS, LABELS)
+    model = with_questions().fit(FOUNDERS, LABELS)
     loaded = ReasonedRuleMining.load(model.save(tmp_path / "with"))
     assert loaded.rule_questions_ == model.rule_questions_
     cases = ["founder: engineer, exit", "founder: chef"]

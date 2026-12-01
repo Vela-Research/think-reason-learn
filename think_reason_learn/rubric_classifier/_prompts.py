@@ -1,4 +1,4 @@
-"""The teacher's and the writer's prompts, and the checks built from a rubric."""
+"""The teacher's and the generator's prompts, and the checks built from a rubric."""
 
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ _LISTED: Final = 100
 
 
 def rubric_block(rubric: Rubric) -> str:
-    """The rubric, its criteria and its outcomes, as the teacher and writer see it."""
+    """The rubric, its criteria and outcomes, as the teacher and generator see it."""
     parts: list[str] = []
     if rubric.text.strip():
         parts.append(f"Policy:\n{rubric.text.strip()}")

@@ -95,7 +95,7 @@ def write_checks(
 
     Returns:
         The checks, as criteria of kind ``"positive"`` or ``"negative"``: pass
-        them to ``RubricClassifier(checks=...)`` to ask them as written.
+        them to ``RubricClassifier(expert_questions=...)`` to ask them as written.
 
     Raises:
         NoOutputError: No writer gave a usable reply; the message says why for

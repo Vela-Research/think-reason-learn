@@ -129,7 +129,7 @@ type Teacher = Callable[[Rubric, str], TeacherVerdict]
 
 @dataclass(frozen=True, slots=True)
 class Mistake:
-    """A case the current model gets wrong, shown to the writer of new checks.
+    """A case the current model gets wrong, shown to the generator of new checks.
 
     Args:
         case: The case's text.

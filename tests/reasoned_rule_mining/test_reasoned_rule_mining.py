@@ -235,7 +235,7 @@ def test_the_mined_rules_become_questions_weighed_beside_the_policy(
     merging = [
         c for c in writer.calls if c.schema and "conditions" in c.schema.model_fields
     ]
-    assert len(merging) == 1 and merging[0].prompt.count("- [") == 12
+    assert len(merging) == 1 and (merging[0].prompt or "").count("- [") == 12
     assert len(model.combiner_.coef) == 3 + 3  # the cascade, then one per question
     asked = {c.sample for c in answerer.calls if ENGINEER in c.questions}
     assert len(asked) == len(FOUNDERS) - 12  # the samples the miner never saw

@@ -6,14 +6,13 @@ Changelog
 - **Reasoned Rule Mining asks rule questions.** The generator merges the mined rules into at most
   ``n_rule_questions=30`` yes/no conditions, in one more call. The answerer answers each one for every sample, and
   the logistic regression weighs the answers beside its judgement under the policy. ``rule_questions_`` holds them.
-  The single policy question often ranks samples weakly, because one answer has to carry every rule. In the
-  experiments this is ported from, on 14 datasets scored both ways with Jev, the rule questions raised ROC AUC on
-  every one, by 0.04 on average and by as much as 0.21. They cost one answering call more for each sample (more for
-  a model that answers few questions a call). ``n_rule_questions=0`` asks none, as before.
-- **The harsh second look is off by default** (``use_harsh=False``; it was ``True``). In the same experiments, on 15
-  datasets, it changed ROC AUC by less than 0.001 on average. With few calibration samples it can take the weight from
-  the first pass: one fit with 550 calibration samples fell from 0.66 to 0.51. ``use_harsh=True`` runs it as before,
-  and ``harsh_answerer`` is only used with it (a warning says so when it is given without).
+  The single policy question can rank samples weakly, because one answer has to carry every rule. The rule
+  questions cost one answering call more for each sample (more for a model that answers few questions a call).
+  ``n_rule_questions=0`` asks none, as before.
+- **The harsh second look is off by default** (``use_harsh=False``; it was ``True``). It rarely changes the ranking,
+  and with few calibration samples it can take the weight from the first pass: one fit with 550 calibration samples
+  fell from ROC AUC 0.66 to 0.51. ``use_harsh=True`` runs it as before, and ``harsh_answerer`` is only used with it
+  (a warning says so when it is given without).
 - A model saved by 0.4 loads and predicts as it did, with no rule questions.
 
 0.4.4 (2026-11-20)

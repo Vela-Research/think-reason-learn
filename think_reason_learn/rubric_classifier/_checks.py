@@ -1,4 +1,4 @@
-"""Yes/no checks: built from a policy's criteria by templates, or given, or written.
+"""Yes/no checks: built from a rubric's criteria by templates, or given, or written.
 
 A check's id is ``"<criterion id>.<form>"``, with the boundary appended for the
 forms asked once per boundary (``"C1.reach2"``). Checks of your own and written
@@ -15,21 +15,21 @@ from typing import Final, Literal, get_args
 import numpy as np
 import pandas as pd
 
-from ._prompts import applies_check, met_check, reach_check, whole_policy
-from ._types import KINDS, Criterion, Kind, Policy
+from ._prompts import applies_check, met_check, reach_check, whole_rubric
+from ._types import KINDS, Criterion, Kind, Rubric
 
-type Form = Literal["reach", "applies", "met", "policy"]
+type Form = Literal["reach", "applies", "met", "rubric"]
 """How a criterion is asked: whether judging by it alone a case reaches each
 outcome (once per boundary), whether it applies, or whether it is met.
-``"policy"`` asks the first of these once per boundary for the whole policy."""
+``"rubric"`` asks the first of these once per boundary for the whole rubric."""
 
 type Signs = Literal["criteria", "free"]
 """How weights are bounded: by what each check says, or not at all."""
 
 FORMS: Final[tuple[Form, ...]] = get_args(Form.__value__)
 SIGNS: Final[tuple[Signs, ...]] = get_args(Signs.__value__)
-POLICY_GROUP: Final = "policy"
-"""The group of the checks that judge by the whole policy."""
+RUBRIC_GROUP: Final = "rubric"
+"""The group of the checks that judge by the whole rubric."""
 OWN: Final = "own"
 WRITTEN: Final = "written"
 COLUMNS: Final = ("id", "group", "form", "kind", "question")
@@ -47,17 +47,17 @@ class Check:
     question: str
 
 
-def policy_checks(
-    policy: Policy, templates: Sequence[Form], *, skip: Collection[str] = ()
+def rubric_checks(
+    rubric: Rubric, templates: Sequence[Form], *, skip: Collection[str] = ()
 ) -> list[Check]:
     """The checks ``templates`` build from the criteria not in ``skip``.
 
-    A policy with no criteria is judged as a whole (the ``"policy"`` form),
+    A rubric with no criteria is judged as a whole (the ``"rubric"`` form),
     whatever the templates.
     """
-    outcomes = policy.outcomes[1:]  # boundary k separates outcome k - 1 from k
+    outcomes = rubric.outcomes[1:]  # boundary k separates outcome k - 1 from k
     checks: list[Check] = []
-    for criterion in policy.criteria:
+    for criterion in rubric.criteria:
         if criterion.id in skip:
             continue
         cid, kind = criterion.id, criterion.kind
@@ -81,13 +81,13 @@ def policy_checks(
                 checks.append(
                     Check(f"{cid}.met", cid, form, kind, met_check(criterion))
                 )
-    if "policy" in templates or not policy.criteria:
-        text = whole_policy(policy)
+    if "rubric" in templates or not rubric.criteria:
+        text = whole_rubric(rubric)
         checks += [
             Check(
-                f"{POLICY_GROUP}.reach{k}",
-                POLICY_GROUP,
-                "policy",
+                f"{RUBRIC_GROUP}.reach{k}",
+                RUBRIC_GROUP,
+                "rubric",
                 "positive",
                 reach_check(text, o),
             )
@@ -132,7 +132,7 @@ def _bounds(check: Check, signs: Signs) -> tuple[float, float]:
     free = (-np.inf, np.inf)
     if signs == "free" or check.form == "applies":
         return free
-    if check.form in ("reach", "policy"):
+    if check.form in ("reach", "rubric"):
         return (0.0, np.inf)
     return {"positive": (0.0, np.inf), "negative": (-np.inf, 0.0)}.get(check.kind, free)
 

@@ -1,12 +1,12 @@
-"""PolicyClassifier: a written policy, labelled cases or both, as ordered outcomes.
+"""RubricClassifier: a written rubric, labelled cases or both, as ordered outcomes.
 
 Fitting runs four steps, each using the library's sessions, cache and cost cap:
 
-1. Labels: your labels are kept; a teacher applies the policy to the rest.
-2. Checks: yes/no checks built from the policy's criteria by templates, plus
+1. Labels: your labels are kept; a teacher applies the rubric to the rest.
+2. Checks: yes/no checks built from the rubric's criteria by templates, plus
    checks of your own; a criterion the teacher could not judge on most cases
    is dropped.
-3. Written checks (with a writer): a model reads the cases the current checks
+3. Written checks (with a generator): a model reads the cases the current checks
    get wrong, out of fold, and writes new checks; repeated for each round.
 4. Weights: the answerer answers every check for every labelled case, and an
    ordinal model (``core.fit_ordinal``) weighs them, one weight per check.
@@ -16,18 +16,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import numbers
-from collections.abc import Collection, Generator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext
+from collections.abc import Collection, Mapping, Sequence
 from typing import Final, Literal, Self
 
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
-from pandas.api.types import is_scalar
 
 from think_reason_learn.core._answers import yes_probabilities
-from think_reason_learn.core._classifier import Labels, Proba, TRLClassifier, Work
+from think_reason_learn.core._classifier import Labels, Proba, TRLClassifier
 from think_reason_learn.core._data import Classes, LabelInput, TextInput, take, to_texts
 from think_reason_learn.core._ordinal import (
     CS,
@@ -53,7 +50,6 @@ from think_reason_learn.llm import (
     LLMSession,
     Models,
     UsageRecord,
-    config_context,
     estimate_answers,
     estimate_generations,
     mean_tokens,
@@ -66,7 +62,7 @@ from think_reason_learn.llm import (
 from ._checks import (
     FORMS,
     OWN,
-    POLICY_GROUP,
+    RUBRIC_GROUP,
     SIGNS,
     WRITTEN,
     Check,
@@ -74,7 +70,7 @@ from ._checks import (
     Signs,
     from_frame,
     own_checks,
-    policy_checks,
+    rubric_checks,
     to_frame,
     weight_bounds,
 )
@@ -91,8 +87,8 @@ from ._labels import (
     unjudged_shares,
     verdicts,
 )
-from ._prompts import TEACHER_INSTRUCTIONS, policy_block
-from ._types import Criterion, Explanation, Mistake, Policy, Teacher, TeacherVerdict
+from ._prompts import TEACHER_INSTRUCTIONS, rubric_block
+from ._types import Criterion, Explanation, Mistake, Rubric, Teacher, TeacherVerdict
 from ._writer import CHECKS_PER_ROUND, writer_reply_tokens, written_checks
 
 logger = logging.getLogger(__name__)
@@ -111,39 +107,41 @@ numbers."""
 LOPSIDED_SHARE: Final = 0.9
 """Above this share of the training labels on one outcome, fit warns."""
 _SHOWN_TOKENS: Final = 25
-"""Cases the writer is shown in full, for estimates."""
+"""Cases the generator is shown in full, for estimates."""
 
 
-class PolicyClassifier(TRLClassifier):
-    """A decision with 2 to 4 ordered outcomes, from a written policy, labels or both.
+class RubricClassifier(TRLClassifier):
+    """A decision with 2 to 4 ordered outcomes, from a written rubric, labels or both.
 
-    Each case gets yes/no checks built from the policy's criteria (and any of
+    Each case gets yes/no checks built from the rubric's criteria (and any of
     your own), a cheap answerer answers them, and an ordinal model weighs the
     answers, one weight per check. The labels it learns from are yours where
     you give them and a teacher's elsewhere: a strong model applying the
-    policy. With a writer, a model also writes new checks from the cases the
+    rubric. With a generator, a model also writes new checks from the cases the
     current ones get wrong. Every prediction can be explained in points, by
     criterion.
 
     As in scikit-learn, ``classes_`` holds the outcomes sorted and
     ``predict_proba``'s columns follow it; ``outcomes_`` holds them lowest
-    first, as the policy orders them.
+    first, as the rubric orders them.
 
     Args:
-        policy: The policy: its text, its ordered outcomes and its criteria.
+        rubric: The rubric: its text, its ordered outcomes and its criteria.
         answerer: Model(s) that answer the checks. Defaults to Jev.
         teacher: Reasoning model(s) that label the cases with no label by
-            applying the policy, or your own function ``(policy, case_text) ->
+            applying the rubric, or your own function ``(rubric, case_text) ->
             TeacherVerdict``. Needed when a case has no label.
-        writer: Reasoning model(s) that write new checks. ``None`` writes none.
+        generator: Reasoning model(s) that write new checks from the cases the
+            current ones get wrong. ``None`` writes none.
         templates: The checks built from each criterion (see ``Form``):
             ``"reach"`` (once per boundary), ``"applies"``, ``"met"``, and
-            ``"policy"`` (the whole policy, once per boundary); all four by
-            default. A policy with no criteria is judged as a whole.
-        writer_rounds: Rounds of written checks; ``None`` is 1 with a writer
+            ``"rubric"`` (the whole rubric, once per boundary); all four by
+            default. A rubric with no criteria is judged as a whole.
+        n_rounds: Rounds of written checks; ``None`` is 1 with a generator
             and 0 without.
-        checks: Yes/no checks of your own, asked as written: ``Criterion(id,
-            text, kind)``.
+        expert_questions: Yes/no checks of your own, asked as written: a
+            ``Criterion(id, text, kind)``, or a text (ids ``E1``, ``E2``... in
+            order, kind ``"neutral"``).
         signs: ``"criteria"`` bounds each weight by what its check says (a
             positive check may only raise the outcome, a negative one only
             lower it; see ``weight_bounds``); ``"free"`` does not.
@@ -156,48 +154,44 @@ class PolicyClassifier(TRLClassifier):
             ways weighs half, and the report gives its consistency.
         teacher_check: How many of your labelled cases the teacher also
             judges, to measure how well it follows your labels
-            (``report_["policy_vs_labels"]``). Only measured: your labels stay
+            (``report_["teacher_vs_labels"]``). Only measured: your labels stay
             as they are and its verdicts are not learned from. 0 for none.
-        max_cost_usd: A cost cap for each fit and predict, in US dollars; the
-            one in ``config_context`` applies when ``None``.
         random_state: Seed for the folds.
         verbose: Show progress when above 0.
     """
 
     def __init__(
         self,
-        policy: Policy | None = None,
+        rubric: Rubric | None = None,
         answerer: Models = "jev",
         *,
         teacher: Models | Teacher | None = None,
-        writer: Models | None = None,
-        templates: tuple[Form, ...] = ("reach", "applies", "met", "policy"),
-        writer_rounds: int | None = None,
-        checks: tuple[Criterion, ...] = (),
+        generator: Models | None = None,
+        templates: tuple[Form, ...] = ("reach", "applies", "met", "rubric"),
+        n_rounds: int | None = None,
+        expert_questions: tuple[str | Criterion, ...] = (),
         signs: Signs = "criteria",
         decision: Decision = "likely",
         cv: int = 5,
         Cs: tuple[float, ...] = CS,
         teacher_draws: int = 1,
         teacher_check: int = 50,
-        max_cost_usd: float | None = None,
         random_state: int | None = 42,
         verbose: int = 0,
     ) -> None:
-        self.policy = policy
+        self.rubric = rubric
         self.answerer = answerer
         self.teacher = teacher
-        self.writer = writer
+        self.generator = generator
         self.templates = templates
-        self.writer_rounds = writer_rounds
-        self.checks = checks
+        self.n_rounds = n_rounds
+        self.expert_questions = expert_questions
         self.signs = signs
         self.decision = decision
         self.cv = cv
         self.Cs = Cs
         self.teacher_draws = teacher_draws
         self.teacher_check = teacher_check
-        self.max_cost_usd = max_cost_usd
         self.random_state = random_state
         self.verbose = verbose
 
@@ -211,7 +205,7 @@ class PolicyClassifier(TRLClassifier):
     scorer_: OrdinalScorer
     cut_points_: Floats | None
     unjudged_: dict[str, float]
-    policy_vs_labels_: dict[str, float | int | None] | None
+    teacher_vs_labels_: dict[str, float | int | None] | None
     dropped_criteria_: tuple[str, ...]
     report_: dict[str, object]
     _fit_weights: Floats | None = None
@@ -284,11 +278,11 @@ class PolicyClassifier(TRLClassifier):
             ValueError: An id is unknown, or both muted and locked.
         """
         require_fitted(self)
-        policy = self._policy()
+        rubric = self._policy()
         frame = self.labels_
         if labels is not None:
-            codes = outcome_codes(policy, labels, len(frame))
-            frame = _relabelled(frame, policy, codes)
+            codes = outcome_codes(rubric, labels, len(frame))
+            frame = _relabelled(frame, rubric, codes)
         checks = from_frame(self.checks_)
         fixed = self._fixed(checks, mute, lock)
         previous, self.labels_ = self.labels_, frame
@@ -306,17 +300,7 @@ class PolicyClassifier(TRLClassifier):
             raise
         return self
 
-    def write_instructions(self) -> str:
-        """Not used: a ``PolicyClassifier`` follows its written policy instead."""
-        raise NotImplementedError(
-            "PolicyClassifier follows its written policy and takes no instructions."
-        )
-
     # The fit.
-
-    async def _fit(self, X: TextInput, y: LabelInput) -> Self:
-        with self._cost_cap():
-            return await super()._fit(X, y)
 
     async def _weighted_fit(
         self, X: TextInput, y: LabelInput | None, sample_weight: SampleWeight | None
@@ -329,26 +313,22 @@ class PolicyClassifier(TRLClassifier):
         finally:
             del self._fit_weights
 
-    async def _arun[T](self, X: TextInput, doing: str, work: Work[T]) -> T:
-        with self._cost_cap():
-            return await super()._arun(X, doing, work)
-
     def _encode_labels(self, texts: list[str], y: LabelInput) -> tuple[Classes, Labels]:
-        policy = self._policy()
-        codes = outcome_codes(policy, _named_labels(y, policy), len(texts))
+        rubric = self._policy()
+        codes = outcome_codes(rubric, y, len(texts))
         if (codes == UNLABELLED).any() and self.teacher is None:
             raise DataError(
                 f"{int((codes == UNLABELLED).sum())} cases have no label: give "
-                "teacher=... to label them by the policy, or a label for every case."
+                "teacher=... to label them by the rubric, or a label for every case."
             )
-        return np.unique(np.asarray(policy.names)), codes
+        return np.unique(np.asarray(rubric.names)), codes
 
     def _task(self) -> str:
         return self._policy().text
 
     def _check_classes(self, classes: Classes) -> None:
         """Check every setting before any call."""
-        policy = self._policy()
+        rubric = self._policy()
         if unknown := set(self.templates) - set(FORMS):
             raise ValueError(f"templates {sorted(unknown)} are not among {FORMS}.")
         if self.signs not in SIGNS:
@@ -361,34 +341,36 @@ class PolicyClassifier(TRLClassifier):
             raise ValueError(f"teacher_check must be 0 or more: {self.teacher_check}.")
         if self.cv < 2 or not self.Cs or min(self.Cs) <= 0:
             raise ValueError("cv needs 2 or more folds, and Cs values above 0.")
-        if self.writer_rounds is not None and self.writer_rounds < 0:
-            raise ValueError(f"writer_rounds must be 0 or more: {self.writer_rounds}.")
-        checks = self._starting_checks(policy, ())
+        if self.n_rounds is not None and self.n_rounds < 0:
+            raise ValueError(f"n_rounds must be 0 or more: {self.n_rounds}.")
+        checks = self._starting_checks(rubric, ())
         if not checks and not self._rounds():
-            raise ValueError("No checks to ask: give templates=, checks= or a writer.")
-        _check_ids(checks, policy)
+            raise ValueError(
+                "No checks to ask: give templates=, expert_questions= or a generator."
+            )
+        _check_ids(checks, rubric)
         self._models("answerer", "answer")
         self._writer()
         if self.teacher is not None:
             resolve_teacher(self.teacher)
 
     async def _afit(self, texts: list[str], y: Labels, session: LLMSession) -> None:
-        policy = self._policy()
-        self.outcomes_ = np.asarray(policy.names)
+        rubric = self._policy()
+        self.outcomes_ = np.asarray(rubric.names)
         answerer = self._models("answerer", "answer")
         teacher = resolve_teacher(self.teacher) if self.teacher is not None else None
         labels = await label_rows(
-            session, policy, texts, y, teacher, draws=self.teacher_draws
+            session, rubric, texts, y, teacher, draws=self.teacher_draws
         )
         weights = self._fit_weights
         labels.insert(len(labels.columns) - 1, "sample_weight", 1.0)
         if weights is not None:
             labels["sample_weight"] = weights
             labels["weight"] = labels["weight"] * weights
-        self.policy_vs_labels_ = await self._check_teacher(
-            session, policy, texts, y, teacher
+        self.teacher_vs_labels_ = await self._check_teacher(
+            session, rubric, texts, y, teacher
         )
-        shares = unjudged_shares(labels, policy)
+        shares = unjudged_shares(labels, rubric)
         judged = int(
             ((labels["source"] == "teacher") & labels["outcome"].notna()).sum()
         )
@@ -405,10 +387,10 @@ class PolicyClassifier(TRLClassifier):
                 f"The teacher could not judge criteria {dropped} on more than "
                 f"{UNJUDGED_SHARE:.0%} of the cases; their checks are dropped."
             )
-        checks = self._starting_checks(policy, dropped)
+        checks = self._starting_checks(rubric, dropped)
         if not checks and not self._rounds():
             raise DataError("Every criterion was dropped: no checks are left to ask.")
-        codes = outcome_codes(policy, labels["outcome"], len(labels))
+        codes = outcome_codes(rubric, labels["outcome"], len(labels))
         rows = np.flatnonzero(codes != UNLABELLED)
         if len(np.unique(codes[rows])) < 2:
             raise DataError(
@@ -426,7 +408,7 @@ class PolicyClassifier(TRLClassifier):
                 )
             except NoOutputError as error:
                 logger.warning(
-                    f"The writer wrote nothing usable in round {round_} ({error}); "
+                    f"The generator wrote nothing usable in round {round_} ({error}); "
                     "fitting with the checks so far."
                 )
                 break
@@ -451,7 +433,7 @@ class PolicyClassifier(TRLClassifier):
     async def _check_teacher(
         self,
         session: LLMSession,
-        policy: Policy,
+        rubric: Rubric,
         texts: list[str],
         y: Labels,
         teacher: TeacherSpec | None,
@@ -460,9 +442,9 @@ class PolicyClassifier(TRLClassifier):
         rows = self._gold_checked(y)
         if teacher is None or not len(rows):
             return None
-        found = await verdicts(session, teacher, policy, take(texts, rows), draw=0)
+        found = await verdicts(session, teacher, rubric, take(texts, rows), draw=0)
         pairs = [
-            (int(y[r]), policy.names.index(v.outcome))
+            (int(y[r]), rubric.names.index(v.outcome))
             for r, v in zip(rows.tolist(), found, strict=True)
             if isinstance(v, TeacherVerdict)
         ]
@@ -478,7 +460,7 @@ class PolicyClassifier(TRLClassifier):
         return {
             "n": len(pairs),
             "exact": float((labelled == judged).mean()),
-            "kappa": quadratic_kappa(labelled, judged, len(policy.names)),
+            "kappa": quadratic_kappa(labelled, judged, len(rubric.names)),
         }
 
     async def _write(
@@ -492,8 +474,8 @@ class PolicyClassifier(TRLClassifier):
         round_: int,
     ) -> list[Check]:
         """Checks written from the cases the current ones get wrong, out of fold."""
-        policy = self._policy()
-        codes = outcome_codes(policy, self.labels_["outcome"], len(texts))[rows]
+        rubric = self._policy()
+        codes = outcome_codes(rubric, self.labels_["outcome"], len(texts))[rows]
         _, out_of_fold = await asyncio.to_thread(
             self._fit_scorer, checks, answers[rows], codes, {}, rows
         )
@@ -505,8 +487,8 @@ class PolicyClassifier(TRLClassifier):
         mistakes = [
             Mistake(
                 texts[rows[i]],
-                policy.names[int(codes[i])],
-                policy.names[int(predicted[i])],
+                rubric.names[int(codes[i])],
+                rubric.names[int(predicted[i])],
                 why[rows[i]],
             )
             for i in wrong.tolist()
@@ -514,7 +496,7 @@ class PolicyClassifier(TRLClassifier):
         written = await written_checks(
             session,
             self._writer(),
-            policy,
+            rubric,
             mistakes,
             current=[c.question for c in checks],
             prefix=f"W{round_}-",
@@ -544,8 +526,8 @@ class PolicyClassifier(TRLClassifier):
         unjudged: Mapping[str, float],
     ) -> None:
         """Fit the weights on the labelled, answered cases; set what depends on them."""
-        policy = self._policy()
-        codes = outcome_codes(policy, self.labels_["outcome"], len(self.labels_))
+        rubric = self._policy()
+        codes = outcome_codes(rubric, self.labels_["outcome"], len(self.labels_))
         answered = (
             ~np.isnan(answers).all(axis=1)
             if answers.shape[1]
@@ -560,7 +542,7 @@ class PolicyClassifier(TRLClassifier):
             )
         if len(np.unique(codes[rows])) < 2:
             raise DataError("The labelled cases need at least two different outcomes.")
-        _warn_if_lopsided(codes[rows], policy)
+        _warn_if_lopsided(codes[rows], rubric)
         # A locked weight means what it meant at fit only on the fit's scale.
         kept = (self.scorer_.mean, self.scorer_.scale) if locked else None
         scorer, out_of_fold = self._fit_scorer(
@@ -632,8 +614,8 @@ class PolicyClassifier(TRLClassifier):
         unjudged: Mapping[str, float],
     ) -> dict[str, object]:
         """How well the model agrees with its labels, out of fold, and with what."""
-        policy = self._policy()
-        names = policy.names
+        rubric = self._policy()
+        names = rubric.names
         source = self.labels_["source"].to_numpy(dtype=object)
         second = self.labels_["second"].to_numpy(dtype=object)
         outcome = self.labels_["outcome"].to_numpy(dtype=object)
@@ -689,8 +671,8 @@ class PolicyClassifier(TRLClassifier):
             "C": self.scorer_.C,
             "cv_auc": self.scorer_.cv_auc,
             **(
-                {"policy_vs_labels": self.policy_vs_labels_}
-                if self.policy_vs_labels_ is not None
+                {"teacher_vs_labels": self.teacher_vs_labels_}
+                if self.teacher_vs_labels_ is not None
                 else {}
             ),
             "muted": muted,
@@ -746,7 +728,7 @@ class PolicyClassifier(TRLClassifier):
         return np.array([classes.index(o) for o in self.outcomes_.tolist()], np.intp)
 
     def _explanations(self, answers: Floats) -> list[Explanation]:
-        policy = self._policy()
+        rubric = self._policy()
         checks = from_frame(self.checks_)
         used = self.checks_["used"].to_numpy(dtype=bool)
         points = POINTS * self.scorer_.contributions(answers)
@@ -755,7 +737,7 @@ class PolicyClassifier(TRLClassifier):
         bounds = decision_bounds(self.scorer_.thresholds, self.cut_points_)
         cutoffs = {
             name: float(POINTS * bound)
-            for name, bound in zip(policy.names[1:], bounds, strict=True)
+            for name, bound in zip(rubric.names[1:], bounds, strict=True)
         }
         dropped = self.dropped_criteria_
         explanations: list[Explanation] = []
@@ -777,9 +759,9 @@ class PolicyClassifier(TRLClassifier):
             baseline = 0.0
             explanations.append(
                 Explanation(
-                    outcome=policy.names[int(outcomes[i])],
+                    outcome=rubric.names[int(outcomes[i])],
                     probabilities={
-                        n: float(p) for n, p in zip(policy.names, proba[i], strict=True)
+                        n: float(p) for n, p in zip(rubric.names, proba[i], strict=True)
                     },
                     points=baseline + sum(ordered.values()),
                     baseline=baseline,
@@ -799,9 +781,9 @@ class PolicyClassifier(TRLClassifier):
     def _fit_plan(
         self, texts: list[str], y: Labels, classes: Classes
     ) -> list[UsageRecord]:
-        policy = self._policy()
+        rubric = self._policy()
         answerer = self._models("answerer", "answer")
-        checks = self._starting_checks(policy, ())
+        checks = self._starting_checks(rubric, ())
         planned: list[UsageRecord] = []
         asked = int((y == UNLABELLED).sum())
         checked = len(self._gold_checked(y))
@@ -809,7 +791,7 @@ class PolicyClassifier(TRLClassifier):
         if asked + checked and teacher is not None and not callable(teacher):
             prompt = (
                 text_tokens(TEACHER_INSTRUCTIONS)
-                + text_tokens(policy_block(policy))
+                + text_tokens(rubric_block(rubric))
                 + mean_tokens(texts)
             )
             calls = asked * self.teacher_draws + checked
@@ -825,7 +807,7 @@ class PolicyClassifier(TRLClassifier):
         planned.append(estimate_answers(answerer, texts, [c.question for c in checks]))
         if rounds := self._rounds():
             prompt = (
-                text_tokens(policy_block(policy))
+                text_tokens(rubric_block(rubric))
                 + _SHOWN_TOKENS * mean_tokens(texts)
                 + (len(checks) + rounds * CHECKS_PER_ROUND) * QUESTION_TOKENS
             )
@@ -834,7 +816,7 @@ class PolicyClassifier(TRLClassifier):
                     self._writer(),
                     prompt,
                     calls=rounds,
-                    role="writer",
+                    role="generator",
                     reply_tokens=writer_reply_tokens(CHECKS_PER_ROUND),
                 ),
                 estimate_answers(
@@ -853,40 +835,33 @@ class PolicyClassifier(TRLClassifier):
         checks = from_frame(self.checks_)
         return [c.question for c, u in zip(checks, used, strict=True) if u]
 
-    def _policy(self) -> Policy:
-        if self.policy is None:
+    def _policy(self) -> Rubric:
+        if self.rubric is None:
             raise ValueError(
-                "PolicyClassifier needs policy=Policy(text=..., outcomes=..., "
+                "RubricClassifier needs rubric=Rubric(text=..., outcomes=..., "
                 "criteria=...)."
             )
-        if not isinstance(self.policy, Policy):  # pyright: ignore[reportUnnecessaryIsInstance]  # settings can be set to anything
-            raise TypeError(f"policy must be a Policy, got {type(self.policy)}.")
-        return self.policy
+        if not isinstance(self.rubric, Rubric):  # pyright: ignore[reportUnnecessaryIsInstance]  # settings can be set to anything
+            raise TypeError(f"rubric must be a Rubric, got {type(self.rubric)}.")
+        return self.rubric
 
-    def _starting_checks(self, policy: Policy, dropped: Collection[str]) -> list[Check]:
+    def _starting_checks(self, rubric: Rubric, dropped: Collection[str]) -> list[Check]:
         """The checks from templates and your own, before any are written."""
-        built = policy_checks(policy, self.templates, skip=dropped)
-        return [*built, *own_checks(self.checks, OWN)]
+        built = rubric_checks(rubric, self.templates, skip=dropped)
+        return [*built, *own_checks(_expert_criteria(self.expert_questions), OWN)]
 
     def _rounds(self) -> int:
-        if self.writer_rounds is None:
-            return 1 if self.writer is not None else 0
-        return self.writer_rounds
+        if self.n_rounds is None:
+            return 1 if self.generator is not None else 0
+        return self.n_rounds
 
     def _writer(self) -> tuple[Endpoint, ...]:
-        """The writer's models; none when no checks are written."""
+        """The generator's models; none when no checks are written."""
         if not self._rounds():
             return ()
-        if self.writer is None:
-            raise ValueError("writer_rounds needs writer=..., a reasoning model.")
-        return resolve_models(self.writer, param="writer", task="generate")
-
-    @contextmanager
-    def _cost_cap(self) -> Generator[None]:
-        """``max_cost_usd`` in effect, if set."""
-        cap = self.max_cost_usd
-        with config_context(max_cost_usd=cap) if cap is not None else nullcontext():
-            yield
+        if self.generator is None:
+            raise ValueError("n_rounds needs generator=..., a reasoning model.")
+        return resolve_models(self.generator, param="generator", task="generate")
 
     def _saved_params(self) -> Mapping[str, object]:
         """The settings, without a teacher function, which cannot be saved."""
@@ -912,53 +887,28 @@ class PolicyClassifier(TRLClassifier):
         }
 
 
-def _warn_if_lopsided(codes: Labels, policy: Policy) -> None:
+def _warn_if_lopsided(codes: Labels, rubric: Rubric) -> None:
     """Warn when one outcome has nearly every training label."""
-    shares = np.bincount(codes, minlength=len(policy.names)) / len(codes)
+    shares = np.bincount(codes, minlength=len(rubric.names)) / len(codes)
     top = int(np.argmax(shares))
     if shares[top] > LOPSIDED_SHARE:
         logger.warning(
-            f"{shares[top]:.0%} of the training labels are {policy.names[top]}, so "
-            "there is little to learn the other outcomes from: the policy may be "
+            f"{shares[top]:.0%} of the training labels are {rubric.names[top]}, so "
+            "there is little to learn the other outcomes from: the rubric may be "
             "too strict or too loose for these cases."
         )
 
 
-def _named_labels(y: LabelInput, policy: Policy) -> LabelInput:
-    """``y``, with class codes read as the outcomes they stand for.
-
-    scikit-learn's ``cross_val_predict`` fits on labels encoded as 0, 1, ...
-    in ``classes_`` (sorted) order. Labels that are all such codes, and none an
-    outcome's name, are read that way.
-    """
-    values: list[object] = np.asarray(y, dtype=object).ravel().tolist()
-    names, ordered = set(policy.names), sorted(policy.names)
-    read: list[str | None] = []
-    for value in values:
-        if is_scalar(value) and bool(pd.isna([value])[0]):
-            read.append(None)
-        elif (
-            not isinstance(value, bool)  # a bool is an Integral too
-            and isinstance(value, numbers.Integral)
-            and str(value) not in names
-            and 0 <= int(value) < len(ordered)
-        ):
-            read.append(ordered[int(value)])
-        else:
-            return y  # a name, or not a class code
-    return read if any(r is not None for r in read) else y
-
-
-def _relabelled(frame: pd.DataFrame, policy: Policy, codes: Labels) -> pd.DataFrame:
+def _relabelled(frame: pd.DataFrame, rubric: Rubric, codes: Labels) -> pd.DataFrame:
     """``frame`` with new outcomes; a changed one becomes yours, its weight kept."""
-    old = outcome_codes(policy, frame["outcome"], len(frame)).tolist()
+    old = outcome_codes(rubric, frame["outcome"], len(frame)).tolist()
     rows: list[dict[str, object]] = frame.to_dict("records")  # pyright: ignore[reportAssignmentType]  # string column names
     for i, (new, before) in enumerate(zip(codes.tolist(), old, strict=True)):
         if new == before:
             continue
         weight = rows[i]["sample_weight"]
         rows[i] = {
-            "outcome": None if new == UNLABELLED else policy.names[new],
+            "outcome": None if new == UNLABELLED else rubric.names[new],
             "source": None if new == UNLABELLED else "gold",
             "confidence": np.nan if new == UNLABELLED else 1.0,
             "why": "",
@@ -985,10 +935,18 @@ def _checked_weights(sample_weight: SampleWeight | None, n: int) -> Floats | Non
     return weights
 
 
-def _check_ids(checks: Sequence[Check], policy: Policy) -> None:
+def _expert_criteria(questions: Sequence[str | Criterion]) -> list[Criterion]:
+    """Your checks as criteria: a text gets the id ``E<n>``, by its place."""
+    return [
+        q if isinstance(q, Criterion) else Criterion(f"E{n}", q)
+        for n, q in enumerate(questions, 1)
+    ]
+
+
+def _check_ids(checks: Sequence[Check], rubric: Rubric) -> None:
     ids = [c.id for c in checks]
     if repeated := sorted({i for i in ids if ids.count(i) > 1}):
         raise ValueError(f"Check ids must differ; repeated: {repeated}.")
-    taken = any(c.group == POLICY_GROUP and c.form != "policy" for c in checks)
-    if taken or POLICY_GROUP in {c.id for c in policy.criteria}:
-        raise ValueError(f"The id {POLICY_GROUP!r} is kept for whole-policy checks.")
+    taken = any(c.group == RUBRIC_GROUP and c.form != "rubric" for c in checks)
+    if taken or RUBRIC_GROUP in {c.id for c in rubric.criteria}:
+        raise ValueError(f"The id {RUBRIC_GROUP!r} is kept for whole-rubric checks.")

@@ -18,7 +18,7 @@ from think_reason_learn.llm import (
 )
 
 from ._prompts import WRITER_INSTRUCTIONS, writer_prompt
-from ._types import Criterion, Mistake, Policy
+from ._types import Criterion, Mistake, Rubric
 
 CHECKS_PER_ROUND: Final = 30
 """Checks the writer is asked for at most, per round."""
@@ -34,7 +34,7 @@ def writer_reply_tokens(n_checks: int) -> int:
 async def written_checks(
     session: LLMSession,
     writer: Sequence[Endpoint],
-    policy: Policy,
+    rubric: Rubric,
     mistakes: Sequence[Mistake],
     *,
     current: Sequence[str] = (),
@@ -49,8 +49,8 @@ async def written_checks(
         return ()
     reply = await session.generate(
         writer,
-        writer_prompt(policy, current, mistakes, n_checks),
-        role="writer",
+        writer_prompt(rubric, current, mistakes, n_checks),
+        role="generator",
         schema=_Checks,
         instructions=WRITER_INSTRUCTIONS,
         reply_tokens=writer_reply_tokens(n_checks),
@@ -67,7 +67,7 @@ async def written_checks(
 
 
 def write_checks(
-    policy: Policy,
+    rubric: Rubric,
     mistakes: Sequence[Mistake],
     writer: Models,
     *,
@@ -78,14 +78,14 @@ def write_checks(
 ) -> tuple[Criterion, ...]:
     """Write new yes/no checks that would tell apart the cases a model gets wrong.
 
-    One call to the writer, which reads the policy, the checks already asked
+    One call to the writer, which reads the rubric, the checks already asked
     and the mistakes (the first 25 with their case's text, then up to 100 more
     by their reasons), and writes checks a literal model can answer from a
     case's text. Use mistakes from cases the model did not learn from, such as
     out-of-fold predictions, or the checks fit the model's own errors.
 
     Args:
-        policy: The policy the outcomes follow.
+        rubric: The rubric the outcomes follow.
         mistakes: The cases the current model gets wrong.
         writer: Reasoning model(s) that write the checks.
         current: The checks already asked, by text; new ones repeat none.
@@ -95,7 +95,7 @@ def write_checks(
 
     Returns:
         The checks, as criteria of kind ``"positive"`` or ``"negative"``: pass
-        them to ``PolicyClassifier(checks=...)`` to ask them as written.
+        them to ``RubricClassifier(checks=...)`` to ask them as written.
 
     Raises:
         NoOutputError: No writer gave a usable reply; the message says why for
@@ -104,7 +104,7 @@ def write_checks(
     """
     return run_sync(
         awrite_checks(
-            policy,
+            rubric,
             mistakes,
             writer,
             current=current,
@@ -116,7 +116,7 @@ def write_checks(
 
 
 async def awrite_checks(
-    policy: Policy,
+    rubric: Rubric,
     mistakes: Sequence[Mistake],
     writer: Models,
     *,
@@ -132,7 +132,7 @@ async def awrite_checks(
         return await written_checks(
             LLMSession(usage=usage),
             models,
-            policy,
+            rubric,
             mistakes,
             current=current,
             n_checks=n_checks,

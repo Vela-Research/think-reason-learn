@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import inspect
 import re
+import warnings
 from collections.abc import Callable, Sequence
 from typing import Final
 
@@ -23,6 +24,11 @@ from sklearn.base import (
     clone,  # pyright: ignore[reportUnknownVariableType]  # partial annotation
 )
 from sklearn.linear_model import LogisticRegression, LogisticRegressionCV
+from sklearn.metrics import (
+    balanced_accuracy_score,  # pyright: ignore[reportUnknownVariableType]  # partial annotation
+    cohen_kappa_score,  # pyright: ignore[reportUnknownVariableType]  # partial annotation
+    roc_auc_score,  # pyright: ignore[reportUnknownVariableType]  # partial annotation
+)
 from sklearn.model_selection import (
     StratifiedKFold,
     cross_val_predict,  # pyright: ignore[reportUnknownVariableType]  # partial annotation
@@ -155,3 +161,29 @@ def minimize_bounded(
         options={"maxiter": max_iter},
     )
     return np.asarray(result.x, dtype=float)  # pyright: ignore[reportUnknownMemberType]  # partial annotation
+
+
+def kappa(y: Codes, predicted: Codes, n_outcomes: int) -> float:
+    """Cohen's kappa with quadratic weights over outcomes ``0 .. n_outcomes - 1``.
+
+    NaN when chance alone agrees perfectly.
+    """
+    with warnings.catch_warnings(), np.errstate(divide="ignore", invalid="ignore"):
+        warnings.simplefilter("ignore")  # the undefined case, returned as NaN
+        score = cohen_kappa_score(  # pyright: ignore[reportUnknownVariableType]  # partial annotation
+            y, predicted, labels=np.arange(n_outcomes), weights="quadratic"
+        )
+    return float(score)  # pyright: ignore[reportUnknownArgumentType]  # partial annotation
+
+
+def balanced_accuracy(y: Codes, predicted: Codes) -> float:
+    """The mean recall over the outcomes ``y`` has."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # predicted outcomes y lacks count for none
+        score = balanced_accuracy_score(y, predicted)  # pyright: ignore[reportUnknownVariableType]  # partial annotation
+    return float(score)  # pyright: ignore[reportUnknownArgumentType]  # partial annotation
+
+
+def roc_auc(positive: Bools, scores: Floats) -> float:
+    """The area under the ROC curve of ``scores``, ties counted half."""
+    return float(roc_auc_score(positive, scores))  # pyright: ignore[reportUnknownArgumentType]  # partial annotation

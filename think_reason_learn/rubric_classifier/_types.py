@@ -1,4 +1,4 @@
-"""A written policy: its ordered outcomes and criteria, and verdicts on cases."""
+"""A written rubric: its ordered outcomes and criteria, and verdicts on cases."""
 
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ class Outcome:
 
 @dataclass(frozen=True, slots=True)
 class Criterion:
-    """A criterion of a policy, or a yes/no check of your own.
+    """A criterion of a rubric, or a yes/no check of your own.
 
     Args:
         id: Your id for it, e.g. ``"C1"``; explanations group reasons by it.
@@ -66,14 +66,14 @@ class Criterion:
 
 
 @dataclass(frozen=True, slots=True)
-class Policy:
-    """A written policy that puts each case in one of 2 to 4 ordered outcomes.
+class Rubric:
+    """A written rubric that puts each case in one of 2 to 4 ordered outcomes.
 
     Args:
-        text: The policy in your own words. May be empty when ``criteria`` are
+        text: The rubric in your own words. May be empty when ``criteria`` are
             given.
         outcomes: The outcomes from lowest to highest, e.g. ``NO < MAYBE < YES``.
-        criteria: What the policy weighs, each with your own id.
+        criteria: What the rubric weighs, each with your own id.
     """
 
     text: str = ""
@@ -87,7 +87,7 @@ class Policy:
         names = [o.name for o in self.outcomes]
         if not MIN_OUTCOMES <= len(names) <= MAX_OUTCOMES:
             raise ValueError(
-                f"A policy needs {MIN_OUTCOMES} to {MAX_OUTCOMES} outcomes, lowest "
+                f"A rubric needs {MIN_OUTCOMES} to {MAX_OUTCOMES} outcomes, lowest "
                 f"first; got {names}."
             )
         if len(set(names)) != len(names):
@@ -96,7 +96,7 @@ class Policy:
         if len(set(ids)) != len(ids):
             raise ValueError(f"Criterion ids must differ, got {ids}.")
         if not self.text.strip() and not self.criteria:
-            raise ValueError("A policy needs a text, criteria, or both.")
+            raise ValueError("A rubric needs a text, criteria, or both.")
 
     @property
     def names(self) -> tuple[str, ...]:
@@ -106,7 +106,7 @@ class Policy:
 
 @dataclass(frozen=True, slots=True)
 class TeacherVerdict:
-    """A teacher's judgement of one case under the policy.
+    """A teacher's judgement of one case under the rubric.
 
     Args:
         outcome: The outcome's name.
@@ -123,8 +123,8 @@ class TeacherVerdict:
     why: str = ""
 
 
-type Teacher = Callable[[Policy, str], TeacherVerdict]
-"""Your own teacher: the outcome of one case's text under the policy."""
+type Teacher = Callable[[Rubric, str], TeacherVerdict]
+"""Your own teacher: the outcome of one case's text under the rubric."""
 
 
 @dataclass(frozen=True, slots=True)

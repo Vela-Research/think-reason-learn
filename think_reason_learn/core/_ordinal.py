@@ -17,7 +17,7 @@ cut-offs tuned on rows the model did not learn from.
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Final
 
@@ -26,6 +26,7 @@ import numpy.typing as npt
 from scipy.special import expit
 from sklearn.model_selection import StratifiedKFold
 
+from think_reason_learn.core import _sklearn
 from think_reason_learn.core._sklearn import (
     Codes,
     Floats,
@@ -36,6 +37,8 @@ from think_reason_learn.exceptions import DataError
 
 logger = logging.getLogger(__name__)
 
+type Rows = npt.NDArray[np.intp] | slice
+"""Row indices, or every row."""
 type Bounds = Sequence[tuple[float, float]]
 """Per column, the lowest and highest weight allowed; ``-inf``/``inf`` for none."""
 
@@ -172,15 +175,11 @@ def fit_ordinal(
         np.ones(len(y)) if sample_weight is None else np.asarray(sample_weight, float)
     )
     _check(answers, y, k, weights)
-    flat = answer_spread(answers) < min_spread
-    allowed = [
-        (0.0, 0.0) if is_flat else bound
-        for is_flat, bound in zip(
-            flat.tolist(), _checked_bounds(bounds, answers.shape[1]), strict=True
-        )
-    ]
+    if not Cs:
+        raise ValueError("Cs needs at least one value.")
+    allowed = _allowed(bounds, answers, min_spread)
 
-    def fitted(rows: npt.NDArray[np.intp] | slice, c: float) -> OrdinalScorer:
+    def fitted(rows: Rows, c: float) -> OrdinalScorer:
         return _fit_once(
             answers[rows],
             y[rows],
@@ -192,8 +191,6 @@ def fit_ordinal(
             standardise=standardise,
         )
 
-    if not Cs:
-        raise ValueError("Cs needs at least one value.")
     folds = _n_folds(cv, y, k)
     if folds < 2:
         logger.warning(
@@ -204,21 +201,8 @@ def fit_ordinal(
         return scorer, scorer.proba(answers)
     splitter = StratifiedKFold(folds, shuffle=True, random_state=random_state)
     splits = stratified_folds(splitter, answers, y)
-    best: tuple[tuple[float, float], float, Floats] | None = None
-    for c in Cs:
-        out_of_fold = np.empty((len(y), k))
-        eta = np.empty(len(y))
-        for train, held_out in splits:
-            fold = fitted(train, c)
-            eta[held_out] = fold.eta(answers[held_out])
-            out_of_fold[held_out] = fold.proba(answers[held_out])
-        score = (mean_auc(boundary_aucs(y, eta, k)), -_log_loss(out_of_fold, y))
-        if best is None or score > best[0]:
-            best = (score, c, out_of_fold)
-    assert best is not None  # Cs is not empty
-    score, c, out_of_fold = best
-    scorer = fitted(slice(None), c)
-    return replace(scorer, cv_auc=score[0]), out_of_fold
+    auc, c, out_of_fold = _best_c(fitted, answers, y, k, Cs, splits)
+    return replace(fitted(slice(None), c), cv_auc=auc), out_of_fold
 
 
 def answer_spread(answers: Floats) -> Floats:
@@ -296,25 +280,18 @@ def mean_auc(aucs: Sequence[float | None]) -> float:
 def quadratic_kappa(y: Codes, predicted: Codes, n_outcomes: int) -> float | None:
     """Cohen's kappa with quadratic weights: 1 is perfect agreement, 0 chance.
 
-    ``None`` when chance alone agrees perfectly (one outcome only).
+    ``None`` with no rows, or when chance alone agrees perfectly (one outcome
+    only).
     """
     if not len(y):
         return None
-    observed = np.zeros((n_outcomes, n_outcomes))
-    np.add.at(observed, (y, predicted), 1.0)
-    expected = np.outer(observed.sum(axis=1), observed.sum(axis=0)) / len(y)
-    index = np.arange(n_outcomes)
-    weight = (index[:, None] - index[None, :]) ** 2 / max(n_outcomes - 1, 1) ** 2
-    chance = float((weight * expected).sum())
-    if chance == 0:
-        return None
-    return 1 - float((weight * observed).sum()) / chance
+    score = _sklearn.kappa(y, predicted, n_outcomes)
+    return None if np.isnan(score) else score
 
 
 def balanced_accuracy(y: Codes, predicted: Codes) -> float | None:
     """The mean recall over the outcomes that have rows; ``None`` with no rows."""
-    recalls = [float((predicted[y == k] == k).mean()) for k in np.unique(y)]
-    return float(np.mean(recalls)) if recalls else None
+    return _sklearn.balanced_accuracy(y, predicted) if len(y) else None
 
 
 def balanced_cuts(scores: Floats, y: Codes, n_outcomes: int) -> Floats:
@@ -335,6 +312,43 @@ def balanced_cuts(scores: Floats, y: Codes, n_outcomes: int) -> Floats:
         for g in chosen
     ]
     return np.array(cuts, dtype=float)
+
+
+def ordinal_loss(
+    params: Floats, z: Floats, y: Codes, k: int, weights: Floats, c: float
+) -> tuple[float, Floats]:
+    """The penalised negative log-likelihood and its gradient at ``params``.
+
+    ``params`` holds the weights, then the first cut-point, then the logs of
+    the gaps between cut-points, so the cut-points always increase. The loss
+    is the weighted mean over rows plus ``|w|^2 / (2 C n)``, the objective of
+    scikit-learn's L2 logistic regression divided by ``C n``.
+    """
+    n, m = int(z.shape[0]), int(z.shape[1])
+    w = params[:m]
+    t = _thresholds(params[m:])
+    s = _cumulative(z @ w, t)  # P(outcome >= j), j = 1 .. K-1
+    d = s * (1 - s)  # its derivative in eta
+    # Padded so that outcome y lies between columns y and y + 1.
+    ones, zeros = np.ones((n, 1)), np.zeros((n, 1))
+    s_padded, d_padded = np.hstack([ones, s, zeros]), np.hstack([zeros, d, zeros])
+    rows = np.arange(n)
+    upper_s, lower_s = s_padded[rows, y], s_padded[rows, y + 1]
+    upper_d, lower_d = d_padded[rows, y], d_padded[rows, y + 1]
+    p = np.maximum(upper_s - lower_s, _FLOOR)
+    share = weights / n
+    loss = float((share * -np.log(p)).sum() + w @ w / (2 * c * n))
+    grad_w = z.T @ (share * -(upper_d - lower_d) / p) + w / (c * n)
+    # The outcome's probability rises with the cut-point below it and falls
+    # with the one above it.
+    grad_padded = np.zeros((n, k + 1))
+    grad_padded[rows, y] += upper_d / p
+    grad_padded[rows, y + 1] -= lower_d / p
+    grad_t = (grad_padded[:, 1:k] * share[:, None]).sum(axis=0)
+    # t_j = a + sum of exp(gap_i) for i <= j.
+    tail = np.cumsum(grad_t[::-1])[::-1]
+    grad_gaps = np.exp(params[m + 1 :]) * tail[1:]
+    return loss, np.concatenate([grad_w, tail[:1], grad_gaps])
 
 
 def _cut_gains(scores: Floats, y: Codes, n_outcomes: int, candidates: Floats) -> Floats:
@@ -412,43 +426,6 @@ def _fit_once(
     )
 
 
-def ordinal_loss(
-    params: Floats, z: Floats, y: Codes, k: int, weights: Floats, c: float
-) -> tuple[float, Floats]:
-    """The penalised negative log-likelihood and its gradient at ``params``.
-
-    ``params`` holds the weights, then the first cut-point, then the logs of
-    the gaps between cut-points, so the cut-points always increase. The loss
-    is the weighted mean over rows plus ``|w|^2 / (2 C n)``, the objective of
-    scikit-learn's L2 logistic regression divided by ``C n``.
-    """
-    n, m = int(z.shape[0]), int(z.shape[1])
-    w = params[:m]
-    t = _thresholds(params[m:])
-    s = _cumulative(z @ w, t)  # P(outcome >= j), j = 1 .. K-1
-    d = s * (1 - s)  # its derivative in eta
-    # Padded so that outcome y lies between columns y and y + 1.
-    ones, zeros = np.ones((n, 1)), np.zeros((n, 1))
-    s_padded, d_padded = np.hstack([ones, s, zeros]), np.hstack([zeros, d, zeros])
-    rows = np.arange(n)
-    upper_s, lower_s = s_padded[rows, y], s_padded[rows, y + 1]
-    upper_d, lower_d = d_padded[rows, y], d_padded[rows, y + 1]
-    p = np.maximum(upper_s - lower_s, _FLOOR)
-    share = weights / n
-    loss = float((share * -np.log(p)).sum() + w @ w / (2 * c * n))
-    grad_w = z.T @ (share * -(upper_d - lower_d) / p) + w / (c * n)
-    # The outcome's probability rises with the cut-point below it and falls
-    # with the one above it.
-    grad_padded = np.zeros((n, k + 1))
-    grad_padded[rows, y] += upper_d / p
-    grad_padded[rows, y + 1] -= lower_d / p
-    grad_t = (grad_padded[:, 1:k] * share[:, None]).sum(axis=0)
-    # t_j = a + sum of exp(gap_i) for i <= j.
-    tail = np.cumsum(grad_t[::-1])[::-1]
-    grad_gaps = np.exp(params[m + 1 :]) * tail[1:]
-    return loss, np.concatenate([grad_w, tail[:1], grad_gaps])
-
-
 def _log_loss(proba: Floats, y: Codes) -> float:
     """The mean negative log probability of each row's outcome."""
     return float(-np.log(np.maximum(proba[np.arange(len(y)), y], _FLOOR)).mean())
@@ -496,16 +473,47 @@ def _mean_and_spread(answers: Floats) -> tuple[Floats, Floats]:
 
 def _auc(scores: Floats, positive: npt.NDArray[np.bool_]) -> float | None:
     """The area under the ROC curve, ties counted half; ``None`` if one-sided."""
-    n_pos = int(positive.sum())
-    n_neg = len(positive) - n_pos
-    if not n_pos or not n_neg:
+    if positive.all() or not positive.any():
         return None
-    order = np.argsort(scores, kind="mergesort")
-    ranks = np.empty(len(scores))
-    ranks[order] = np.arange(1, len(scores) + 1)
-    _, tied = np.unique(scores, return_inverse=True)  # tied scores share a rank
-    ranks = (np.bincount(tied, weights=ranks) / np.bincount(tied))[tied]
-    return float((ranks[positive].sum() - n_pos * (n_pos + 1) / 2) / (n_pos * n_neg))
+    return _sklearn.roc_auc(positive, scores)
+
+
+def _allowed(bounds: Bounds | None, answers: Floats, min_spread: float) -> Bounds:
+    """``bounds``, with each column too flat to say anything held at 0."""
+    flat = answer_spread(answers) < min_spread
+    checked = _checked_bounds(bounds, answers.shape[1])
+    return [
+        (0.0, 0.0) if is_flat else bound
+        for is_flat, bound in zip(flat.tolist(), checked, strict=True)
+    ]
+
+
+def _best_c(
+    fitted: Callable[[Rows, float], OrdinalScorer],
+    answers: Floats,
+    y: Codes,
+    k: int,
+    Cs: Sequence[float],
+    splits: Sequence[tuple[Rows, Rows]],
+) -> tuple[float, float, Floats]:
+    """The ``C`` that scores best out of fold, with its AUC and probabilities.
+
+    The score is the mean boundary AUC; ties go to the lower log loss.
+    """
+    best: tuple[tuple[float, float], float, Floats] | None = None
+    for c in Cs:
+        out_of_fold = np.empty((len(y), k))
+        eta = np.empty(len(y))
+        for train, held_out in splits:
+            fold = fitted(train, c)
+            eta[held_out] = fold.eta(answers[held_out])
+            out_of_fold[held_out] = fold.proba(answers[held_out])
+        score = (mean_auc(boundary_aucs(y, eta, k)), -_log_loss(out_of_fold, y))
+        if best is None or score > best[0]:
+            best = (score, c, out_of_fold)
+    assert best is not None  # Cs is not empty
+    (auc, _), c, out_of_fold = best
+    return auc, c, out_of_fold
 
 
 def _n_folds(cv: int, y: Codes, k: int) -> int:

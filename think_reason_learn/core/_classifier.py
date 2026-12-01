@@ -157,7 +157,12 @@ class TRLClassifier(Persistable, ClassifierMixin, BaseEstimator, ABC):
         result is stored in ``instructions``, so ``fit`` uses it; set
         ``instructions`` yourself to use your own. This call is not in
         ``usage_``, which counts what ``fit`` spends.
+
+        Raises:
+            NotImplementedError: The model takes no instructions.
         """
+        if self._instructions_purpose is None:
+            raise NotImplementedError(f"{type(self).__name__} takes no instructions.")
         writer = self._models("generator", "generate")
         self.instructions = run_sync(self._written_instructions(LLMSession(), writer))
         return self.instructions

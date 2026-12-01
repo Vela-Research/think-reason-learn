@@ -1,6 +1,6 @@
 """Labelling cases: your labels where you give them, a teacher's elsewhere.
 
-The teacher applies the written policy to one case per call, the policy sent
+The teacher applies the written rubric to one case per call, the rubric sent
 first and marked for prompt caching. Your labels always win: a labelled case is
 never sent to the teacher. With two draws the teacher judges each case twice,
 and a case it judged two ways counts half in the fit.
@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import numbers
 import re
 from collections import Counter
 from collections.abc import Sequence
@@ -34,8 +35,8 @@ from think_reason_learn.llm import (
     run_sync,
 )
 
-from ._prompts import TEACHER_INSTRUCTIONS, case_prompt, policy_block
-from ._types import Policy, Teacher, TeacherVerdict
+from ._prompts import TEACHER_INSTRUCTIONS, case_prompt, rubric_block
+from ._types import Rubric, Teacher, TeacherVerdict
 
 logger = logging.getLogger(__name__)
 
@@ -74,33 +75,51 @@ TEACHER_REPLY_TOKENS: Final = 400
 sizes what each call holds of the cost cap."""
 
 
-def outcome_codes(policy: Policy, y: LabelInput | None, n: int) -> Codes:
+def outcome_codes(rubric: Rubric, y: LabelInput | None, n: int) -> Codes:
     """Each case's outcome index, lowest 0; ``UNLABELLED`` for a missing label.
 
+    Labels are outcome names. A number is refused, even one whose text is a
+    name, since it could stand for any outcome.
+
     Raises:
-        DataError: ``y`` has the wrong length or a label that is no outcome.
+        DataError: ``y`` has the wrong length, a number, or a label that is no
+            outcome.
     """
     if y is None:
         return np.full(n, UNLABELLED, dtype=np.intp)
     values: list[object] = np.asarray(y, dtype=object).ravel().tolist()
     if len(values) != n:
         raise DataError(f"X has {n} cases and y has {len(values)} labels.")
-    index = {name: k for k, name in enumerate(policy.names)}
+    index = {name: k for k, name in enumerate(rubric.names)}
     codes = np.full(n, UNLABELLED, dtype=np.intp)
     unknown: set[str] = set()
     for i, value in enumerate(values):
         if is_scalar(value) and bool(pd.isna([value])[0]):  # None, NaN, pd.NA
             continue
+        if isinstance(value, numbers.Number):
+            raise DataError(_number_labels(rubric, value))
         if (code := index.get(str(value))) is None:
             unknown.add(str(value))
         else:
             codes[i] = code
     if unknown:
         raise DataError(
-            f"y has labels {sorted(unknown)} that are not the policy's outcomes "
-            f"{list(policy.names)}; use None for a case with no label."
+            f"y has labels {sorted(unknown)} that are not the rubric's outcomes "
+            f"{list(rubric.names)}; use None for a case with no label."
         )
     return codes
+
+
+def _number_labels(rubric: Rubric, value: object) -> str:
+    """Why a number is refused as a label, and what to give instead."""
+    return (
+        f"y has the number {value!r} as a label; give each case its outcome's name "
+        f"({', '.join(rubric.names)}, lowest first), as text. A number could stand "
+        "for any outcome: scikit-learn's cross_val_predict(method='predict_proba') "
+        "numbers the labels it sees in sorted order, so it cannot be used here. "
+        "Use cross_val_predict(method='predict'), or cross_validate with a "
+        "probability scorer such as 'roc_auc_ovr'."
+    )
 
 
 def resolve_teacher(teacher: Models | Teacher) -> TeacherSpec:
@@ -112,7 +131,7 @@ def resolve_teacher(teacher: Models | Teacher) -> TeacherSpec:
 
 async def label_rows(
     session: LLMSession,
-    policy: Policy,
+    rubric: Rubric,
     texts: Sequence[str],
     codes: Codes,
     teacher: TeacherSpec | None,
@@ -127,16 +146,16 @@ async def label_rows(
             "a label for every case."
         )
     rows: list[list[object]] = [
-        [policy.names[c], "gold", 1.0, "", (), (), None, None, 1.0]
+        [rubric.names[c], "gold", 1.0, "", (), (), None, None, 1.0]
         if c != UNLABELLED
         else [None, None, math.nan, "", (), (), None, None, 0.0]
         for c in codes.tolist()
     ]
     if teacher is not None and len(asked):
         cases = take(texts, asked)
-        first = await verdicts(session, teacher, policy, cases, draw=0)
+        first = await verdicts(session, teacher, rubric, cases, draw=0)
         second = (
-            await verdicts(session, teacher, policy, cases, draw=1)
+            await verdicts(session, teacher, rubric, cases, draw=1)
             if draws > 1
             else [None] * len(cases)
         )
@@ -167,7 +186,7 @@ def most_common(failures: Sequence[str]) -> str:
 async def verdicts(
     session: LLMSession,
     teacher: TeacherSpec,
-    policy: Policy,
+    rubric: Rubric,
     cases: Sequence[str],
     *,
     draw: int,
@@ -177,7 +196,7 @@ async def verdicts(
 
     async def one(case: str) -> TeacherVerdict | str:
         if callable(teacher):
-            return _checked(await asyncio.to_thread(teacher, policy, case), policy)
+            return _checked(await asyncio.to_thread(teacher, rubric, case), rubric)
         try:
             reply = await session.generate(
                 models,
@@ -185,17 +204,17 @@ async def verdicts(
                 role="teacher",
                 schema=_Verdict,
                 instructions=TEACHER_INSTRUCTIONS,
-                prefix=policy_block(policy),
+                prefix=rubric_block(rubric),
                 draw=draw,
                 reply_tokens=TEACHER_REPLY_TOKENS,
             )
         except NoOutputError as error:
             return "; ".join(error.reasons) or str(error)
-        return _verdict(reply, policy)
+        return _verdict(reply, rubric)
 
-    # The policy is the prefix of every call, and a model can only read it from its
+    # The rubric is the prefix of every call, and a model can only read it from its
     # cache once a call has written it: calls sent all at once would each pay for the
-    # whole policy. So one case goes first, then the rest together.
+    # whole rubric. So one case goes first, then the rest together.
     first: list[TeacherVerdict | str] = []
     if len(cases) > 1 and not callable(teacher):
         first = [await one(cases[0])]
@@ -207,7 +226,7 @@ async def verdicts(
     return first + [task.result() for task in tasks]
 
 
-def unjudged_shares(labels: pd.DataFrame, policy: Policy) -> dict[str, float]:
+def unjudged_shares(labels: pd.DataFrame, rubric: Rubric) -> dict[str, float]:
     """Per criterion, the share of the teacher's cases it could not judge."""
     judged = labels[(labels["source"] == "teacher") & labels["outcome"].notna()]
     if not len(judged):
@@ -215,12 +234,12 @@ def unjudged_shares(labels: pd.DataFrame, policy: Policy) -> dict[str, float]:
     lists: list[tuple[str, ...]] = judged["unjudged"].tolist()
     return {
         c.id: sum(c.id in unjudged for unjudged in lists) / len(lists)
-        for c in policy.criteria
+        for c in rubric.criteria
     }
 
 
 def label_cases(
-    policy: Policy,
+    rubric: Rubric,
     X: TextInput,
     teacher: Models | Teacher,
     *,
@@ -231,7 +250,7 @@ def label_cases(
     random_state: int | None = 42,
     usage: Usage | None = None,
 ) -> pd.DataFrame:
-    """Label cases by a written policy: your labels kept, the teacher's elsewhere.
+    """Label cases by a written rubric: your labels kept, the teacher's elsewhere.
 
     The teacher judges each case with no label in ``y``, one case per call.
     With ``pool`` and ``min_per_outcome``, an outcome with fewer labels than
@@ -245,10 +264,10 @@ def label_cases(
     cache, and ``max_cost_usd`` for the whole call.
 
     Args:
-        policy: The policy to apply.
+        rubric: The rubric to apply.
         X: The cases: one text each, or a DataFrame (rows as ``column: value``).
-        teacher: Reasoning model(s) that apply the policy, or your own function
-            ``(policy, case_text) -> TeacherVerdict``.
+        teacher: Reasoning model(s) that apply the rubric, or your own function
+            ``(rubric, case_text) -> TeacherVerdict``.
         y: Your labels, outcome names, with ``None`` for a case to label.
         draws: 2 asks the teacher twice per case: the second outcome is in
             ``second``, and a case judged two ways weighs ``0.5``.
@@ -263,7 +282,7 @@ def label_cases(
         ``confidence``, ``why``, ``criteria``, ``unjudged``, ``second``,
         ``failure`` (why the teacher gave no verdict: the provider's error, an
         empty or cut-off reply, a reply that is not the JSON asked for, or an
-        outcome the policy does not have), ``sampling_weight``, ``weight``
+        outcome the rubric does not have), ``sampling_weight``, ``weight``
         (sampling weight times half for a case judged two ways) and ``pool``.
 
     Raises:
@@ -272,7 +291,7 @@ def label_cases(
     """
     return run_sync(
         alabel_cases(
-            policy,
+            rubric,
             X,
             teacher,
             y=y,
@@ -286,7 +305,7 @@ def label_cases(
 
 
 async def alabel_cases(
-    policy: Policy,
+    rubric: Rubric,
     X: TextInput,
     teacher: Models | Teacher,
     *,
@@ -299,7 +318,7 @@ async def alabel_cases(
 ) -> pd.DataFrame:
     """Label cases from async code. See ``label_cases``."""
     texts, _ = to_texts(X)
-    codes = outcome_codes(policy, y, len(texts))
+    codes = outcome_codes(rubric, y, len(texts))
     spec = resolve_teacher(teacher)
     _check_draws(draws)
     extra = to_texts(pool)[0] if pool is not None else []
@@ -307,10 +326,10 @@ async def alabel_cases(
 
     async def work() -> pd.DataFrame:
         session = LLMSession(usage=usage)
-        labels = await label_rows(session, policy, texts, codes, spec, draws=draws)
+        labels = await label_rows(session, rubric, texts, codes, spec, draws=draws)
         labels.insert(0, "case", texts)
         return await _topped_up(
-            session, policy, labels, extra, spec, draws, min_per_outcome, rng
+            session, rubric, labels, extra, spec, draws, min_per_outcome, rng
         )
 
     return await run_async(work())
@@ -318,7 +337,7 @@ async def alabel_cases(
 
 async def _topped_up(
     session: LLMSession,
-    policy: Policy,
+    rubric: Rubric,
     labels: pd.DataFrame,
     pool: Sequence[str],
     teacher: TeacherSpec,
@@ -330,19 +349,19 @@ async def _topped_up(
     outcomes: list[object] = labels["outcome"].tolist()
     short: dict[str, int] = {
         name: min_per_outcome - outcomes.count(name)
-        for name in policy.names
+        for name in rubric.names
         if outcomes.count(name) < min_per_outcome
     }
-    screened = dict.fromkeys(policy.names, 0)
+    screened = dict.fromkeys(rubric.names, 0)
     kept: list[pd.DataFrame] = []
     order: list[int] = rng.permutation(len(pool)).tolist()
     while short and order:
-        size = max(_POOL_BATCH, sum(short.values()) * len(policy.names))
+        size = max(_POOL_BATCH, sum(short.values()) * len(rubric.names))
         batch, order = [pool[i] for i in order[:size]], order[size:]
         for name in short:
             screened[name] += len(batch)
         codes = np.full(len(batch), UNLABELLED, dtype=np.intp)
-        rows = await label_rows(session, policy, batch, codes, teacher, draws=draws)
+        rows = await label_rows(session, rubric, batch, codes, teacher, draws=draws)
         rows.insert(0, "case", batch)
         found: list[object] = rows["outcome"].tolist()
         kept.append(rows[[o in short for o in found]])
@@ -392,21 +411,21 @@ def _teacher_row(
 _SEPARATOR: Final = re.compile(r"\s*[:\u2013\u2014]\s*|\s+-\s+")
 
 
-def _verdict(reply: _Verdict, policy: Policy) -> TeacherVerdict | str:
+def _verdict(reply: _Verdict, rubric: Rubric) -> TeacherVerdict | str:
     """The reply as a verdict, its outcome matched without regard to case.
 
     A model sometimes writes the outcome with its meaning (``"REJECT: not a
     fit"``, ``"ACCEPT - engage"``): the name before the separator counts.
     """
-    by_name = {name.lower(): name for name in policy.names}
+    by_name = {name.lower(): name for name in rubric.names}
     said = reply.outcome.strip().lower()
     outcome = by_name.get(said) or by_name.get(_SEPARATOR.split(said, maxsplit=1)[0])
     if outcome is None:
         return (
-            f"the outcome {reply.outcome!r} is not one of the policy's "
-            f"{list(policy.names)}"
+            f"the outcome {reply.outcome!r} is not one of the rubric's "
+            f"{list(rubric.names)}"
         )
-    ids = {c.id for c in policy.criteria}
+    ids = {c.id for c in rubric.criteria}
     return TeacherVerdict(
         outcome=outcome,
         confidence=min(max(reply.confidence, 0.0), 1.0),
@@ -416,12 +435,12 @@ def _verdict(reply: _Verdict, policy: Policy) -> TeacherVerdict | str:
     )
 
 
-def _checked(verdict: TeacherVerdict, policy: Policy) -> TeacherVerdict:
-    """Your teacher's verdict, which must name an outcome of the policy."""
-    if not isinstance(verdict, TeacherVerdict) or verdict.outcome not in policy.names:  # pyright: ignore[reportUnnecessaryIsInstance]  # your function may return anything
+def _checked(verdict: TeacherVerdict, rubric: Rubric) -> TeacherVerdict:
+    """Your teacher's verdict, which must name an outcome of the rubric."""
+    if not isinstance(verdict, TeacherVerdict) or verdict.outcome not in rubric.names:  # pyright: ignore[reportUnnecessaryIsInstance]  # your function may return anything
         raise DataError(
             f"The teacher returned {verdict!r}; it must return a TeacherVerdict "
-            f"whose outcome is one of {list(policy.names)}."
+            f"whose outcome is one of {list(rubric.names)}."
         )
     return verdict
 

@@ -1,4 +1,4 @@
-"""Policy decisions offline: will the recipient love this gift? NO < MAYBE < YES."""
+"""Rubric decisions offline: will the recipient love this gift? NO < MAYBE < YES."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from sklearn.metrics import (
 )
 from sklearn.model_selection import (
     cross_val_predict,  # pyright: ignore[reportUnknownVariableType]  # partial annotation
+    cross_validate,  # pyright: ignore[reportUnknownVariableType]  # partial annotation
 )
 
 from think_reason_learn import LLM, Price
@@ -29,19 +30,22 @@ from think_reason_learn.llm import (
     estimate_generations,
     resolve_models,
 )
-from think_reason_learn.policy import (
+from think_reason_learn.rubric_classifier import (
     Criterion,
-    Mistake,
     Outcome,
-    Policy,
-    PolicyClassifier,
+    Rubric,
+    RubricClassifier,
     TeacherVerdict,
     answer_checks,
     label_cases,
-    write_checks,
 )
-from think_reason_learn.policy._checks import policy_checks, weight_bounds
-from think_reason_learn.policy._labels import TEACHER_REPLY_TOKENS, outcome_codes
+from think_reason_learn.rubric_classifier._checks import rubric_checks, weight_bounds
+from think_reason_learn.rubric_classifier._types import Mistake
+from think_reason_learn.rubric_classifier._writer import write_checks
+from think_reason_learn.rubric_classifier._labels import (
+    TEACHER_REPLY_TOKENS,
+    outcome_codes,
+)
 from think_reason_learn.testing import (
     FakeFailure,
     FakeLLM,
@@ -63,7 +67,7 @@ OUTCOMES = (
     Outcome("MAYBE", "the recipient may like the gift"),
     Outcome("YES", "the recipient will love the gift"),
 )
-GIFTS = Policy(
+GIFTS = Rubric(
     text="Will the recipient love this gift?",
     outcomes=OUTCOMES,
     criteria=(HOBBY, OWNS, HANDMADE, LOCAL),
@@ -144,36 +148,36 @@ def fakes() -> Iterator[tuple[FakeLLM, FakeLLM, FakeLLM]]:
         yield teacher, writer, judge
 
 
-def model(**settings: object) -> PolicyClassifier:
+def model(**settings: object) -> RubricClassifier:
     defaults: dict[str, object] = {
-        "policy": GIFTS,
+        "rubric": GIFTS,
         "answerer": "fake:judge",
         "teacher": "fake:teacher",
         "cv": 3,
     }
-    return PolicyClassifier(**{**defaults, **settings})  # pyright: ignore[reportArgumentType]  # settings of the right types
+    return RubricClassifier(**{**defaults, **settings})  # pyright: ignore[reportArgumentType]  # settings of the right types
 
 
 def test_a_policy_is_checked() -> None:
     with pytest.raises(ValueError, match="2 to 4 outcomes"):
-        Policy("t", outcomes=(Outcome("ONLY"),))
+        Rubric("t", outcomes=(Outcome("ONLY"),))
     with pytest.raises(ValueError, match="2 to 4 outcomes"):
-        Policy("t", outcomes=tuple(Outcome(str(i)) for i in range(5)))
+        Rubric("t", outcomes=tuple(Outcome(str(i)) for i in range(5)))
     with pytest.raises(ValueError, match="must differ"):
-        Policy("t", outcomes=(Outcome("A"), Outcome("A")))
+        Rubric("t", outcomes=(Outcome("A"), Outcome("A")))
     with pytest.raises(ValueError, match="ids must differ"):
-        Policy(outcomes=OUTCOMES, criteria=(HOBBY, HOBBY))
+        Rubric(outcomes=OUTCOMES, criteria=(HOBBY, HOBBY))
     with pytest.raises(ValueError, match="text, criteria"):
-        Policy(outcomes=OUTCOMES)
+        Rubric(outcomes=OUTCOMES)
     with pytest.raises(ValueError, match="kind"):
         Criterion("C9", "text", "sideways")  # pyright: ignore[reportArgumentType]  # the wrong kind on purpose
-    assert Policy(outcomes=OUTCOMES, criteria=(HOBBY,)).names == ("NO", "MAYBE", "YES")
+    assert Rubric(outcomes=OUTCOMES, criteria=(HOBBY,)).names == ("NO", "MAYBE", "YES")
     missing = pd.Series(["YES", None, np.nan, pd.NA], dtype=object)
     assert outcome_codes(GIFTS, missing, 4).tolist() == [2, -1, -1, -1]
 
 
 def test_templates_build_checks_per_criterion_and_boundary() -> None:
-    checks = policy_checks(GIFTS, ("reach", "applies", "met"))
+    checks = rubric_checks(GIFTS, ("reach", "applies", "met"))
     ids = [c.id for c in checks if c.group == "C2"]
     assert ids == ["C2.reach1", "C2.reach2", "C2.applies", "C2.met"]
     reach2 = next(c.question for c in checks if c.id == "C1.reach2")
@@ -181,8 +185,8 @@ def test_templates_build_checks_per_criterion_and_boundary() -> None:
         f'Policy: "{HOBBY.text}"\nJudged by this policy alone, the case reaches at '
         "least YES: the recipient will love the gift."
     )
-    bare = Policy("Keep it?", (Outcome("NO"), Outcome("YES")), (HOBBY,))
-    [plain] = [c.question for c in policy_checks(bare, ("reach",))][:1]
+    bare = Rubric("Keep it?", (Outcome("NO"), Outcome("YES")), (HOBBY,))
+    [plain] = [c.question for c in rubric_checks(bare, ("reach",))][:1]
     assert plain.endswith("the case reaches at least YES.")
     bounds = dict(
         zip([c.id for c in checks], weight_bounds(checks, "criteria"), strict=False)
@@ -192,15 +196,15 @@ def test_templates_build_checks_per_criterion_and_boundary() -> None:
     assert bounds["C1.met"] == (0.0, np.inf)
     assert bounds["C2.applies"] == bounds["C4.met"] == (-np.inf, np.inf)
     assert set(weight_bounds(checks, "free")) == {(-np.inf, np.inf)}
-    whole = policy_checks(Policy("Love it or not.", OUTCOMES), ("reach",))
-    assert [c.id for c in whole] == ["policy.reach1", "policy.reach2"]
+    whole = rubric_checks(Rubric("Love it or not.", OUTCOMES), ("reach",))
+    assert [c.id for c in whole] == ["rubric.reach1", "rubric.reach2"]
 
 
 def test_it_learns_the_gift_policy_from_the_teacher(
     fakes: tuple[FakeLLM, FakeLLM, FakeLLM],
 ) -> None:
     clf = model().fit(CASES)
-    assert list(clf.outcomes_) == ["NO", "MAYBE", "YES"]  # the policy's order
+    assert list(clf.outcomes_) == ["NO", "MAYBE", "YES"]  # the rubric's order
     assert (clf.predict(CASES) == np.array(LABELS)).mean() == 1.0
     proba = clf.predict_proba(CASES)
     assert proba.shape == (48, 3) and np.allclose(proba.sum(axis=1), 1)
@@ -228,7 +232,7 @@ def test_your_labels_are_never_sent_to_the_teacher(
     assert (clf.labels_["source"] == "gold").sum() == 16
     report = clf.report_
     assert report["cases"] == {"gold": 16, "teacher": 32, "unlabelled": 0}
-    assert "policy_vs_labels" not in report
+    assert "teacher_vs_labels" not in report
     assert all(c.prefix and "C1 [positive]" in c.prefix for c in teacher.calls)
     # Each call carries one case's text, not a list of them.
     assert all(c.prompt in {f"Case:\n{text}" for text in CASES} for c in teacher.calls)
@@ -245,18 +249,18 @@ def test_the_teacher_is_checked_against_your_labels(
     assert {(r.role, r.calls) for r in usage} >= {("teacher", 32 + 10)}
     clf = model(teacher_check=10).fit(CASES, y)
     assert teacher.n_calls == 32 + 10
-    assert clf.policy_vs_labels_ is not None and clf.policy_vs_labels_["n"] == 10
-    assert clf.report_["policy_vs_labels"] == clf.policy_vs_labels_
+    assert clf.teacher_vs_labels_ is not None and clf.teacher_vs_labels_["n"] == 10
+    assert clf.report_["teacher_vs_labels"] == clf.teacher_vs_labels_
     # Measured only: your labels stay, and the teacher's verdicts are not used.
     assert (clf.labels_["source"] == "gold").sum() == 16
     assert clf.labels_["outcome"][0] == "YES"
     everything = model(teacher_check=100).fit(CASES, y)
-    assert everything.report_["policy_vs_labels"] == {
+    assert everything.report_["teacher_vs_labels"] == {
         "n": 16,
         "exact": 15 / 16,
-        "kappa": everything.policy_vs_labels_["kappa"],  # pyright: ignore[reportOptionalSubscript]  # set above
+        "kappa": everything.teacher_vs_labels_["kappa"],  # pyright: ignore[reportOptionalSubscript]  # set above
     }
-    assert model(teacher=None).fit(CASES, LABELS).policy_vs_labels_ is None
+    assert model(teacher=None).fit(CASES, LABELS).teacher_vs_labels_ is None
 
 
 def test_a_criterion_the_teacher_cannot_judge_is_dropped(
@@ -266,7 +270,7 @@ def test_a_criterion_the_teacher_cannot_judge_is_dropped(
     clf = model().fit(CASES)
     assert "C4" not in set(clf.checks_["group"])
     assert clf.dropped_criteria_ == ("C4",) and clf.unjudged_["C4"] == 1.0
-    # Its own checks quote it; the whole-policy checks still read the policy as written.
+    # Its own checks quote it; the whole-rubric checks still read the rubric as written.
     quoted = f'"{LOCAL.text}"'
     assert not any(quoted in q for c in judge.calls for q in c.questions)
     assert clf.explain(CASES[:1])[0].unassessed == ("C4",)
@@ -289,7 +293,7 @@ def test_reasons_add_up_to_the_points(fakes: tuple[FakeLLM, FakeLLM, FakeLLM]) -
         assert explained.baseline + sum(explained.reasons.values()) == explained.points
         assert np.isclose(sum(explained.checks.values()), explained.points)
         assert explained.outcome == predicted
-        assert set(explained.reasons) <= {"C1", "C2", "C3", "policy"}
+        assert set(explained.reasons) <= {"C1", "C2", "C3", "rubric"}
         assert list(explained.cutoffs) == ["MAYBE", "YES"]
     [loved] = clf.explain([case(99, "hm")])
     assert loved.outcome == "YES" and loved.reasons["C1"] > 0
@@ -354,10 +358,10 @@ def test_labels_made_by_label_cases_go_to_a_fit_without_a_teacher(
     )
     labels = labels[labels["outcome"].notna()]
     asked = teacher.n_calls
-    clf = PolicyClassifier(GIFTS, answerer="fake:judge", cv=3)  # as the docs show
+    clf = RubricClassifier(GIFTS, answerer="fake:judge", cv=3)  # as the docs show
     clf.fit(labels["case"], labels["outcome"], sample_weight=labels["weight"])
     assert teacher.n_calls == asked  # nothing asked of the teacher again
-    assert "policy_vs_labels" not in clf.report_
+    assert "teacher_vs_labels" not in clf.report_
 
 
 def test_sample_weights_multiply_the_teachers(
@@ -399,7 +403,7 @@ def test_a_check_with_one_answer_for_every_case_gets_no_weight(
     fakes: tuple[FakeLLM, FakeLLM, FakeLLM],
 ) -> None:
     wrapped = Criterion("Q1", "The gift is wrapped in paper.", "positive")
-    clf = model(checks=(wrapped,)).fit(CASES)  # the answerer says 0.5 to all
+    clf = model(expert_questions=(wrapped,)).fit(CASES)  # the answerer says 0.5 to all
     [row] = clf.checks_[clf.checks_["id"] == "Q1"].to_dict("records")
     assert row["flat"] and not row["used"] and row["points"] == 0
     assert not clf.checks_[clf.checks_["group"] == "C1"]["flat"].any()
@@ -410,25 +414,96 @@ def test_scikit_learn_scorers_read_the_probabilities(
 ) -> None:
     clf = model(teacher=None).fit(CASES, LABELS)
     assert list(clf.classes_) == ["MAYBE", "NO", "YES"]  # sorted, as scikit-learn's
-    assert list(clf.outcomes_) == ["NO", "MAYBE", "YES"]  # the policy's, lowest first
+    assert list(clf.outcomes_) == ["NO", "MAYBE", "YES"]  # the rubric's, lowest first
     proba = clf.predict_proba(CASES)
     assert (clf.classes_[proba.argmax(axis=1)] == clf.predict(CASES)).all()
     [explained] = clf.explain(CASES[5:6])
     assert list(explained.probabilities) == ["NO", "MAYBE", "YES"]
     assert explained.probabilities["MAYBE"] == proba[5, 0]
     assert get_scorer("roc_auc_ovr")(clf, CASES, LABELS) == 1.0
-    out_of_fold = np.asarray(
-        cross_val_predict(
-            model(teacher=None), CASES, LABELS, cv=2, method="predict_proba"
-        ),
-        dtype=float,
+    scores = cross_validate(
+        model(teacher=None), CASES, LABELS, cv=2, scoring="roc_auc_ovr"
     )
-    assert roc_auc_score(LABELS, out_of_fold, multi_class="ovr") > 0.99
-    keep = Policy(GIFTS.text, (Outcome("RETURN"), Outcome("KEEP")), (HOBBY, OWNS))
+    assert np.asarray(scores["test_score"]).min() > 0.99
+    held_out = np.asarray(
+        cross_val_predict(model(teacher=None), CASES, LABELS, cv=2), dtype=object
+    )
+    assert (held_out == np.asarray(LABELS, dtype=object)).mean() > 0.9
+    keep = Rubric(GIFTS.text, (Outcome("RETURN"), Outcome("KEEP")), (HOBBY, OWNS))
     kept = ["KEEP" if "matches a hobby" in text else "RETURN" for text in CASES]
-    two = model(policy=keep, teacher=None).fit(CASES, kept)
+    two = model(rubric=keep, teacher=None).fit(CASES, kept)
     assert list(two.classes_) == ["KEEP", "RETURN"]
     assert get_scorer("roc_auc")(two, CASES, kept) == 1.0
+
+
+def test_number_labels_are_refused_not_read_in_some_order(
+    fakes: tuple[FakeLLM, FakeLLM, FakeLLM],
+) -> None:
+    teacher, _, judge = fakes
+    lowest_first = [GIFTS.names.index(label) for label in LABELS]  # NO=0, MAYBE=1...
+    with pytest.raises(DataError, match="number 0 as a label") as raised:
+        model(teacher=None).fit(CASES, lowest_first)
+    assert "NO, MAYBE, YES, lowest first" in str(raised.value)
+    assert teacher.n_calls == judge.n_calls == 0
+    with pytest.raises(DataError, match="number"):
+        model(teacher=None).fit(CASES, np.asarray(lowest_first))
+    clf = model(teacher=None).fit(CASES, LABELS)
+    with pytest.raises(DataError, match="number"):
+        clf.refit([1] * len(LABELS))
+
+
+def test_cross_val_predict_probabilities_say_why_they_cannot_be_used(
+    fakes: tuple[FakeLLM, FakeLLM, FakeLLM],
+) -> None:
+    # scikit-learn sends the labels as numbers in sorted order of those present.
+    for_all = model(teacher=None)
+    with pytest.raises(DataError, match="cross_val_predict"):
+        cross_val_predict(for_all, CASES, LABELS, cv=2, method="predict_proba")
+    low_mid = [label if label != "YES" else "MAYBE" for label in LABELS]
+    levels = Rubric(
+        GIFTS.text,
+        (Outcome("LOW"), Outcome("MID"), Outcome("HIGH")),
+        GIFTS.criteria,
+    )
+    named = [{"NO": "LOW", "MAYBE": "MID"}[label] for label in low_mid]
+    missing_one = model(rubric=levels, teacher=None)
+    with pytest.raises(DataError, match="cross_val_predict"):
+        cross_val_predict(missing_one, CASES, named, cv=2, method="predict_proba")
+
+
+def test_outcomes_named_as_numbers_take_their_names_as_text(
+    fakes: tuple[FakeLLM, FakeLLM, FakeLLM],
+) -> None:
+    ratings = Rubric(
+        GIFTS.text, (Outcome("1"), Outcome("2"), Outcome("3")), GIFTS.criteria
+    )
+    as_text = [str(GIFTS.names.index(label) + 1) for label in LABELS]
+    clf = model(rubric=ratings, teacher=None).fit(CASES, as_text)
+    assert list(clf.outcomes_) == ["1", "2", "3"]
+    assert (clf.predict(CASES) == np.asarray(as_text, dtype=object)).mean() > 0.9
+    with pytest.raises(DataError, match="as text"):
+        model(rubric=ratings, teacher=None).fit(CASES, [int(r) for r in as_text])
+    two_present = [r if r != "1" else "2" for r in as_text]
+    with pytest.raises(DataError, match="cross_val_predict"):
+        cross_val_predict(
+            model(rubric=ratings, teacher=None),
+            CASES,
+            two_present,
+            cv=2,
+            method="predict_proba",
+        )
+
+
+def test_expert_questions_may_be_plain_text(
+    fakes: tuple[FakeLLM, FakeLLM, FakeLLM],
+) -> None:
+    wrapped = Criterion("Q1", "The gift is wrapped in paper.", "positive")
+    clf = model(expert_questions=("The gift is handmade.", wrapped)).fit(CASES)
+    own = clf.checks_[clf.checks_["form"] == "own"]
+    assert own[["id", "kind", "question"]].values.tolist() == [
+        ["E1", "neutral", "The gift is handmade."],
+        ["Q1", "positive", wrapped.text],
+    ]
 
 
 @pytest.mark.parametrize("decision", ["likely", "balanced"])
@@ -465,8 +540,8 @@ def test_save_and_load_round_trip(
     folder = clf.save(tmp_path / "gifts")
     text = (folder / "model.json").read_text()
     assert "NaN" not in text and json.loads(text)  # strict JSON, NaN answers and all
-    loaded = PolicyClassifier.load(folder)
-    assert loaded.get_params()["policy"] == GIFTS
+    loaded = RubricClassifier.load(folder)
+    assert loaded.get_params()["rubric"] == GIFTS
     assert (loaded.predict_proba(CASES) == clf.predict_proba(CASES)).all()
     assert (loaded.predict(CASES) == clf.predict(CASES)).all()
     assert loaded.labels_.equals(clf.labels_) and loaded.report_ == clf.report_
@@ -477,9 +552,9 @@ def test_save_and_load_round_trip(
 def test_it_keeps_the_library_contract(
     fakes: tuple[FakeLLM, FakeLLM, FakeLLM], tmp_path: Path
 ) -> None:
-    def make() -> PolicyClassifier:
-        judge = LLM("fake:judge", api_key="sk-policy-secret")
-        return PolicyClassifier(GIFTS, judge, teacher="fake:teacher", cv=3)
+    def make() -> RubricClassifier:
+        judge = LLM("fake:judge", api_key="sk-rubric-secret")
+        return RubricClassifier(GIFTS, judge, teacher="fake:teacher", cv=3)
 
     check_classifier(make, CASES, LABELS, tmp_path)
 
@@ -488,9 +563,9 @@ def test_the_writer_adds_checks_from_the_mistakes(
     fakes: tuple[FakeLLM, FakeLLM, FakeLLM],
 ) -> None:
     _, writer, _ = fakes
-    partial = Policy(GIFTS.text, OUTCOMES, (HOBBY, OWNS))  # handmade is missing
-    without = model(policy=partial).fit(CASES)
-    clf = model(policy=partial, writer="fake:writer").fit(CASES)
+    partial = Rubric(GIFTS.text, OUTCOMES, (HOBBY, OWNS))  # handmade is missing
+    without = model(rubric=partial).fit(CASES)
+    clf = model(rubric=partial, generator="fake:writer").fit(CASES)
     [call] = writer.calls
     assert call.prompt and "model said" in call.prompt and "Gift idea" in call.prompt
     written = clf.checks_[clf.checks_["form"] == "written"]
@@ -502,10 +577,10 @@ def test_the_writer_adds_checks_from_the_mistakes(
 def test_a_writer_with_nothing_usable_does_not_stop_the_fit(
     fakes: tuple[FakeLLM, FakeLLM, FakeLLM], caplog: pytest.LogCaptureFixture
 ) -> None:
-    partial = Policy(GIFTS.text, OUTCOMES, (HOBBY, OWNS))  # so there are mistakes
+    partial = Rubric(GIFTS.text, OUTCOMES, (HOBBY, OWNS))  # so there are mistakes
     silent = FakeLLM(generate=lambda request: None)
     with fake_llms(writer=silent), caplog.at_level(logging.WARNING):
-        clf = model(policy=partial, writer="fake:writer", writer_rounds=2)
+        clf = model(rubric=partial, generator="fake:writer", n_rounds=2)
         clf.fit(CASES)
     assert "wrote nothing usable in round 1" in caplog.text
     assert not (clf.checks_["form"] == "written").any()
@@ -537,7 +612,7 @@ def test_a_teacher_of_your_own(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    def mine(policy: Policy, text: str) -> TeacherVerdict:
+    def mine(rubric: Rubric, text: str) -> TeacherVerdict:
         return TeacherVerdict(outcome_of(text), why="by the rule")
 
     clf = model(teacher=mine).fit(CASES)
@@ -545,9 +620,9 @@ def test_a_teacher_of_your_own(
     with caplog.at_level(logging.WARNING):
         folder = clf.save(tmp_path / "mine")
     assert "cannot be saved" in caplog.text
-    assert PolicyClassifier.load(folder).teacher is None
+    assert RubricClassifier.load(folder).teacher is None
 
-    def unknown_outcome(policy: Policy, text: str) -> TeacherVerdict:
+    def unknown_outcome(rubric: Rubric, text: str) -> TeacherVerdict:
         return TeacherVerdict("LOVE")
 
     with pytest.raises(DataError, match="TeacherVerdict"):
@@ -563,13 +638,13 @@ def test_balanced_cut_offs(fakes: tuple[FakeLLM, FakeLLM, FakeLLM]) -> None:
 
 
 def test_two_outcomes(fakes: tuple[FakeLLM, FakeLLM, FakeLLM]) -> None:
-    yes_no = Policy(
+    yes_no = Rubric(
         "Will the recipient love this gift?",
         (Outcome("NO"), Outcome("YES")),
         (HOBBY, OWNS, HANDMADE),
     )
     labels = ["YES" if label == "YES" else "NO" for label in LABELS]
-    clf = model(policy=yes_no, teacher=None).fit(CASES, labels)
+    clf = model(rubric=yes_no, teacher=None).fit(CASES, labels)
     assert (clf.predict(CASES) == np.array(labels)).all()
     assert clf.predict_proba(CASES).shape == (48, 2)
 
@@ -580,16 +655,16 @@ def test_problems_are_caught_before_any_call(
     teacher, _, judge = fakes
     with pytest.raises(DataError, match="no label"):
         model(teacher=None).fit(CASES, [None] * 48)
-    with pytest.raises(DataError, match="not the policy's outcomes"):
+    with pytest.raises(DataError, match="not the rubric's outcomes"):
         model().fit(CASES, ["LOVE"] * 48)
     with pytest.raises(ValueError, match="templates"):
         model(templates=("vibes",)).fit(CASES)
-    with pytest.raises(ValueError, match="needs policy"):
-        PolicyClassifier(answerer="fake:judge").fit(CASES, LABELS)
-    with pytest.raises(ValueError, match="writer"):
-        model(writer_rounds=1).fit(CASES)
-    with pytest.raises(ValueError, match="kept for whole-policy"):
-        model(checks=(Criterion("policy", "Is it wrapped?"),)).fit(CASES)
+    with pytest.raises(ValueError, match="needs rubric"):
+        RubricClassifier(answerer="fake:judge").fit(CASES, LABELS)
+    with pytest.raises(ValueError, match="generator"):
+        model(n_rounds=1).fit(CASES)
+    with pytest.raises(ValueError, match="kept for whole-rubric"):
+        model(expert_questions=(Criterion("rubric", "Is it wrapped?"),)).fit(CASES)
     assert teacher.n_calls == judge.n_calls == 0
 
 
@@ -603,8 +678,7 @@ def test_cost_estimates_and_the_cap(fakes: tuple[FakeLLM, FakeLLM, FakeLLM]) -> 
     calls = {(r.role, r.calls) for r in usage}
     assert ("teacher", 48) in calls and ("answerer", 48) in calls
     assert teacher.n_calls == judge.n_calls == 0
-    priced.max_cost_usd = 1e-6
-    with pytest.raises(BudgetExceededError):
+    with config_context(max_cost_usd=1e-6), pytest.raises(BudgetExceededError):
         priced.fit(CASES)
 
 
@@ -629,17 +703,17 @@ def test_seventy_teacher_calls_fit_a_cap_their_real_cost_fits(
     assert usage.cost_usd <= 1.0
 
 
-def test_teacher_and_writer_calls_hold_their_reply_size(
+def test_teacher_and_generator_calls_hold_their_reply_size(
     fakes: tuple[FakeLLM, FakeLLM, FakeLLM],
 ) -> None:
     quick = {"reasoning_effort": "none", "price": Price(1.0, 4.0)}
     clf = model(
         teacher=LLM("fake:teacher", **quick),  # pyright: ignore[reportArgumentType]  # the settings above
-        writer=LLM("fake:writer", **quick),  # pyright: ignore[reportArgumentType]  # the settings above
+        generator=LLM("fake:writer", **quick),  # pyright: ignore[reportArgumentType]  # the settings above
     )
     planned = {r.role: r for r in clf.estimate_cost(CASES, [None] * 48)}
     assert planned["teacher"].output_tokens == 48 * TEACHER_REPLY_TOKENS == 48 * 400
-    assert planned["writer"].output_tokens == 60 * 30 + 200
+    assert planned["generator"].output_tokens == 60 * 30 + 200
 
 
 def test_each_case_keeps_why_the_teacher_failed(
@@ -659,7 +733,7 @@ def test_each_case_keeps_why_the_teacher_failed(
     assert failure[0].startswith("fake:teacher: no usable output (")
     assert (
         failure[1]
-        == "the outcome 'LOVE IT' is not one of the policy's ['NO', 'MAYBE', 'YES']"
+        == "the outcome 'LOVE IT' is not one of the rubric's ['NO', 'MAYBE', 'YES']"
     )
     assert labels["failure"][2:].isna().all() and labels["outcome"][2:].notna().all()
     assert "Most common reason (1 of 2)" in caplog.text
@@ -765,22 +839,22 @@ def test_a_teacher_outcome_written_with_its_meaning_counts(
 ) -> None:
     """A model sometimes adds the outcome's meaning.
 
-    Seen with a long policy: "REJECT: not a fit".
+    Seen with a long rubric: "REJECT: not a fit".
     """
-    from think_reason_learn.policy._labels import _Verdict, _verdict
+    from think_reason_learn.rubric_classifier._labels import _Verdict, _verdict
 
     got = _verdict(_Verdict(outcome=said), GIFTS)
     if outcome is None:
-        assert isinstance(got, str) and "is not one of the policy's" in got
+        assert isinstance(got, str) and "is not one of the rubric's" in got
     else:
         assert not isinstance(got, str) and got.outcome == outcome
 
 
 def test_the_teacher_sends_one_case_before_the_rest() -> None:
-    """The policy is cached by the first call: the rest go together only after it."""
+    """The rubric is cached by the first call: the rest go together only after it."""
     import asyncio
 
-    from think_reason_learn.policy._labels import _Verdict, verdicts
+    from think_reason_learn.rubric_classifier._labels import _Verdict, verdicts
 
     in_flight: set[str] = set()
     started_with: dict[str, set[str]] = {}

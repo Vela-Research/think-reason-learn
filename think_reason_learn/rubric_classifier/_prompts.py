@@ -1,11 +1,11 @@
-"""The teacher's and the writer's prompts, and the checks built from a policy."""
+"""The teacher's and the writer's prompts, and the checks built from a rubric."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 from typing import Final
 
-from ._types import Criterion, Mistake, Outcome, Policy
+from ._types import Criterion, Mistake, Outcome, Rubric
 
 TEACHER_INSTRUCTIONS: Final = """\
 You apply a written policy to one case and decide its outcome. The outcomes are
@@ -37,28 +37,28 @@ _LISTED: Final = 100
 """Most mistakes listed by their reasons alone."""
 
 
-def policy_block(policy: Policy) -> str:
-    """The policy, its criteria and its outcomes, as the teacher and writer see it."""
+def rubric_block(rubric: Rubric) -> str:
+    """The rubric, its criteria and its outcomes, as the teacher and writer see it."""
     parts: list[str] = []
-    if policy.text.strip():
-        parts.append(f"Policy:\n{policy.text.strip()}")
-    if policy.criteria:
-        listed = "\n".join(f"- {c.id} [{c.kind}]: {c.text}" for c in policy.criteria)
+    if rubric.text.strip():
+        parts.append(f"Policy:\n{rubric.text.strip()}")
+    if rubric.criteria:
+        listed = "\n".join(f"- {c.id} [{c.kind}]: {c.text}" for c in rubric.criteria)
         parts.append(f"Criteria:\n{listed}")
     outcomes = "\n".join(
-        f"{n}. {o.name}: {o.described}" for n, o in enumerate(policy.outcomes, 1)
+        f"{n}. {o.name}: {o.described}" for n, o in enumerate(rubric.outcomes, 1)
     )
     parts.append(f"Outcomes, lowest first:\n{outcomes}")
     return "\n\n".join(parts)
 
 
 def case_prompt(case: str) -> str:
-    """The teacher's prompt for one case; the policy goes before it, cached."""
+    """The teacher's prompt for one case; the rubric goes before it, cached."""
     return f"Case:\n{case}"
 
 
 def writer_prompt(
-    policy: Policy, current: Sequence[str], mistakes: Sequence[Mistake], count: int
+    rubric: Rubric, current: Sequence[str], mistakes: Sequence[Mistake], count: int
 ) -> str:
     """The prompt asking for up to ``count`` new checks from ``mistakes``.
 
@@ -79,7 +79,7 @@ def writer_prompt(
         f"\n\nMore cases it gets wrong, without their text:\n{listed}" if listed else ""
     )
     return (
-        f"{policy_block(policy)}\n\nCurrent checks:\n{checks}\n\n"
+        f"{rubric_block(rubric)}\n\nCurrent checks:\n{checks}\n\n"
         f"Cases the model gets wrong ({len(mistakes)}):\n\n{shown}{more}\n\n"
         f"Write up to {count} new checks."
     )
@@ -108,15 +108,15 @@ def met_check(criterion: Criterion) -> str:
     return f'Criterion: "{criterion.text}"\nThis criterion is met by the case.'
 
 
-def whole_policy(policy: Policy) -> str:
-    """The policy's text and criteria in one, for checks judged by all of it."""
-    parts = [policy.text.strip()] if policy.text.strip() else []
+def whole_rubric(rubric: Rubric) -> str:
+    """The rubric's text and criteria in one, for checks judged by all of it."""
+    parts = [rubric.text.strip()] if rubric.text.strip() else []
     for kind, heading in (
         ("positive", "In favour"),
         ("negative", "Against"),
         ("neutral", "Also weighed"),
     ):
-        if listed := [c.text for c in policy.criteria if c.kind == kind]:
+        if listed := [c.text for c in rubric.criteria if c.kind == kind]:
             parts.append(f"{heading}:\n" + "\n".join(f"- {t}" for t in listed))
     return "\n".join(parts)
 

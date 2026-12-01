@@ -34,10 +34,12 @@ def test_estimates_match_the_calls_made(
         made = model.usage_.calls
         predicted = model.estimate_cost(NEW).calls
         model.predict(NEW)
-    if name in ("gptree", "policy", "policy-rules", "rule-mining"):
+    if name in ("gptree", "policy", "policy-rules", "rule-mining", "rubric-taught"):
         # Counted at their most: every level, every refinement, every second
-        # look. This toy tree stops at one level, a perfectly precise policy
-        # stops refining, and only the good founders get a second look.
+        # look, every round of written checks. This toy tree stops at one
+        # level, a perfectly precise policy stops refining, only the good
+        # founders get a second look, and checks that get no case wrong leave
+        # the generator nothing to write from.
         assert made <= planned.calls
     else:
         assert planned.calls == made

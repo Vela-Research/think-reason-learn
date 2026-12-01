@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 from ._prompts import applies_check, met_check, reach_check, whole_rubric
-from ._types import KINDS, Criterion, Kind, Rubric
+from ._types import KINDS, Criterion, Kind, Outcome, Rubric
 
 type Form = Literal["reach", "applies", "met", "rubric"]
 """How a criterion is asked: whether judging by it alone a case reaches each
@@ -56,31 +56,13 @@ def rubric_checks(
     whatever the templates.
     """
     outcomes = rubric.outcomes[1:]  # boundary k separates outcome k - 1 from k
-    checks: list[Check] = []
-    for criterion in rubric.criteria:
-        if criterion.id in skip:
-            continue
-        cid, kind = criterion.id, criterion.kind
-        for form in templates:
-            if form == "reach":
-                checks += [
-                    Check(
-                        f"{cid}.reach{k}",
-                        cid,
-                        form,
-                        kind,
-                        reach_check(criterion.text, o),
-                    )
-                    for k, o in enumerate(outcomes, 1)
-                ]
-            elif form == "applies":
-                checks.append(
-                    Check(f"{cid}.applies", cid, form, kind, applies_check(criterion))
-                )
-            elif form == "met":
-                checks.append(
-                    Check(f"{cid}.met", cid, form, kind, met_check(criterion))
-                )
+    checks = [
+        check
+        for criterion in rubric.criteria
+        if criterion.id not in skip
+        for form in templates
+        for check in _criterion_checks(criterion, form, outcomes)
+    ]
     if "rubric" in templates or not rubric.criteria:
         text = whole_rubric(rubric)
         checks += [
@@ -142,3 +124,23 @@ def _kind(value: object) -> Kind:
         if value == kind:
             return kind
     raise ValueError(f"Unknown check kind {value!r}.")
+
+
+def _criterion_checks(
+    criterion: Criterion, form: Form, outcomes: Sequence[Outcome]
+) -> list[Check]:
+    """The checks one template builds from one criterion.
+
+    None for ``"rubric"``, which is asked once for the whole rubric.
+    """
+    cid, kind = criterion.id, criterion.kind
+    if form == "reach":
+        return [
+            Check(f"{cid}.reach{k}", cid, form, kind, reach_check(criterion.text, o))
+            for k, o in enumerate(outcomes, 1)
+        ]
+    if form == "applies":
+        return [Check(f"{cid}.applies", cid, form, kind, applies_check(criterion))]
+    if form == "met":
+        return [Check(f"{cid}.met", cid, form, kind, met_check(criterion))]
+    return []

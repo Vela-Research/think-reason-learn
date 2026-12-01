@@ -14,7 +14,6 @@ import pandas as pd
 import pytest
 from sklearn.metrics import (
     get_scorer,  # pyright: ignore[reportUnknownVariableType]  # partial annotation
-    roc_auc_score,  # pyright: ignore[reportUnknownVariableType]  # partial annotation
 )
 from sklearn.model_selection import (
     cross_val_predict,  # pyright: ignore[reportUnknownVariableType]  # partial annotation
@@ -40,12 +39,12 @@ from think_reason_learn.rubric_classifier import (
     label_cases,
 )
 from think_reason_learn.rubric_classifier._checks import rubric_checks, weight_bounds
-from think_reason_learn.rubric_classifier._types import Mistake
-from think_reason_learn.rubric_classifier._writer import write_checks
 from think_reason_learn.rubric_classifier._labels import (
     TEACHER_REPLY_TOKENS,
     outcome_codes,
 )
+from think_reason_learn.rubric_classifier._types import Mistake
+from think_reason_learn.rubric_classifier._writer import write_checks
 from think_reason_learn.testing import (
     FakeFailure,
     FakeLLM,
@@ -158,7 +157,7 @@ def model(**settings: object) -> RubricClassifier:
     return RubricClassifier(**{**defaults, **settings})  # pyright: ignore[reportArgumentType]  # settings of the right types
 
 
-def test_a_policy_is_checked() -> None:
+def test_a_rubric_is_checked() -> None:
     with pytest.raises(ValueError, match="2 to 4 outcomes"):
         Rubric("t", outcomes=(Outcome("ONLY"),))
     with pytest.raises(ValueError, match="2 to 4 outcomes"):
@@ -200,7 +199,7 @@ def test_templates_build_checks_per_criterion_and_boundary() -> None:
     assert [c.id for c in whole] == ["rubric.reach1", "rubric.reach2"]
 
 
-def test_it_learns_the_gift_policy_from_the_teacher(
+def test_it_learns_the_gift_rubric_from_the_teacher(
     fakes: tuple[FakeLLM, FakeLLM, FakeLLM],
 ) -> None:
     clf = model().fit(CASES)
@@ -421,10 +420,10 @@ def test_scikit_learn_scorers_read_the_probabilities(
     assert list(explained.probabilities) == ["NO", "MAYBE", "YES"]
     assert explained.probabilities["MAYBE"] == proba[5, 0]
     assert get_scorer("roc_auc_ovr")(clf, CASES, LABELS) == 1.0
-    scores = cross_validate(
+    scores = cross_validate(  # pyright: ignore[reportUnknownVariableType]  # partial annotation
         model(teacher=None), CASES, LABELS, cv=2, scoring="roc_auc_ovr"
     )
-    assert np.asarray(scores["test_score"]).min() > 0.99
+    assert np.asarray(scores["test_score"], dtype=float).min() > 0.99
     held_out = np.asarray(
         cross_val_predict(model(teacher=None), CASES, LABELS, cv=2), dtype=object
     )
@@ -492,6 +491,25 @@ def test_outcomes_named_as_numbers_take_their_names_as_text(
             cv=2,
             method="predict_proba",
         )
+
+
+def test_the_report_says_when_it_could_not_hold_cases_out(
+    fakes: tuple[FakeLLM, FakeLLM, FakeLLM], caplog: pytest.LogCaptureFixture
+) -> None:
+    held_out = model(teacher=None).fit(CASES, LABELS).report_
+    assert "in_sample" not in held_out and held_out["out_of_fold"] is not None
+    one_yes = LABELS.index("YES")
+    labels = [
+        label if label != "YES" or i == one_yes else "MAYBE"
+        for i, label in enumerate(LABELS)
+    ]
+    with caplog.at_level(logging.WARNING):
+        clf = model(teacher=None, generator="fake:writer").fit(CASES, labels)
+    report = clf.report_
+    assert report["out_of_fold"] is None and report["cv_auc"] is None
+    in_sample = report["in_sample"]
+    assert isinstance(in_sample, dict) and in_sample["all"]["cases"] == 48
+    assert "among those it learned from" in caplog.text  # what the generator saw
 
 
 def test_expert_questions_may_be_plain_text(

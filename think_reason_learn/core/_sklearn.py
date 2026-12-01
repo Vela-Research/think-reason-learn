@@ -170,18 +170,18 @@ def kappa(y: Codes, predicted: Codes, n_outcomes: int) -> float:
     """
     with warnings.catch_warnings(), np.errstate(divide="ignore", invalid="ignore"):
         warnings.simplefilter("ignore")  # the undefined case, returned as NaN
-        score = cohen_kappa_score(  # pyright: ignore[reportUnknownVariableType]  # partial annotation
+        score = cohen_kappa_score(
             y, predicted, labels=np.arange(n_outcomes), weights="quadratic"
         )
-    return float(score)  # pyright: ignore[reportUnknownArgumentType]  # partial annotation
+    return float(score)
 
 
 def balanced_accuracy(y: Codes, predicted: Codes) -> float:
     """The mean recall over the outcomes ``y`` has."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")  # predicted outcomes y lacks count for none
-        score = balanced_accuracy_score(y, predicted)  # pyright: ignore[reportUnknownVariableType]  # partial annotation
-    return float(score)  # pyright: ignore[reportUnknownArgumentType]  # partial annotation
+        score = balanced_accuracy_score(y, predicted)
+    return float(score)
 
 
 def roc_auc(positive: Bools, scores: Floats) -> float:

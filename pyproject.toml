@@ -20,6 +20,7 @@ dependencies = [
     "pandas>=2.3.2,<4",
     "graphviz>=0.21,<0.22",
     "scikit-learn (>=1.7.2,<2.0.0)",
+    "scipy>=1.14.1,<2",  # 1.14.1: the first with Python 3.13 wheels; used directly
     "tqdm (>=4.68.4,<5.0.0)",
     "httpx2>=2.13,<3",
     "genai-prices>=0.1.13,<0.2",

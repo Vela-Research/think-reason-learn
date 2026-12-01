@@ -278,7 +278,7 @@ class RubricClassifier(TRLClassifier):
             ValueError: An id is unknown, or both muted and locked.
         """
         require_fitted(self)
-        rubric = self._policy()
+        rubric = self._rubric()
         frame = self.labels_
         if labels is not None:
             codes = outcome_codes(rubric, labels, len(frame))
@@ -314,7 +314,7 @@ class RubricClassifier(TRLClassifier):
             del self._fit_weights
 
     def _encode_labels(self, texts: list[str], y: LabelInput) -> tuple[Classes, Labels]:
-        rubric = self._policy()
+        rubric = self._rubric()
         codes = outcome_codes(rubric, y, len(texts))
         if (codes == UNLABELLED).any() and self.teacher is None:
             raise DataError(
@@ -324,11 +324,11 @@ class RubricClassifier(TRLClassifier):
         return np.unique(np.asarray(rubric.names)), codes
 
     def _task(self) -> str:
-        return self._policy().text
+        return self._rubric().text
 
     def _check_classes(self, classes: Classes) -> None:
         """Check every setting before any call."""
-        rubric = self._policy()
+        rubric = self._rubric()
         if unknown := set(self.templates) - set(FORMS):
             raise ValueError(f"templates {sorted(unknown)} are not among {FORMS}.")
         if self.signs not in SIGNS:
@@ -355,56 +355,62 @@ class RubricClassifier(TRLClassifier):
             resolve_teacher(self.teacher)
 
     async def _afit(self, texts: list[str], y: Labels, session: LLMSession) -> None:
-        rubric = self._policy()
+        rubric = self._rubric()
         self.outcomes_ = np.asarray(rubric.names)
         answerer = self._models("answerer", "answer")
         teacher = resolve_teacher(self.teacher) if self.teacher is not None else None
-        labels = await label_rows(
-            session, rubric, texts, y, teacher, draws=self.teacher_draws
-        )
-        weights = self._fit_weights
-        labels.insert(len(labels.columns) - 1, "sample_weight", 1.0)
-        if weights is not None:
-            labels["sample_weight"] = weights
-            labels["weight"] = labels["weight"] * weights
+        labels = await self._labels(session, rubric, texts, y, teacher)
         self.teacher_vs_labels_ = await self._check_teacher(
             session, rubric, texts, y, teacher
         )
-        shares = unjudged_shares(labels, rubric)
-        judged = int(
-            ((labels["source"] == "teacher") & labels["outcome"].notna()).sum()
-        )
-        dropped = [cid for cid, share in shares.items() if share > UNJUDGED_SHARE]
-        if dropped and judged < MIN_JUDGED:
-            logger.warning(
-                f"The teacher could not judge criteria {dropped} on most of its "
-                f"{judged} cases; they are kept, since fewer than {MIN_JUDGED} "
-                "cases cannot show a criterion is unjudgeable."
-            )
-            dropped = []
-        if dropped:
-            logger.warning(
-                f"The teacher could not judge criteria {dropped} on more than "
-                f"{UNJUDGED_SHARE:.0%} of the cases; their checks are dropped."
-            )
+        shares, dropped = _droppable(labels, rubric)
         checks = self._starting_checks(rubric, dropped)
         if not checks and not self._rounds():
             raise DataError("Every criterion was dropped: no checks are left to ask.")
-        codes = outcome_codes(rubric, labels["outcome"], len(labels))
-        rows = np.flatnonzero(codes != UNLABELLED)
-        if len(np.unique(codes[rows])) < 2:
-            raise DataError(
-                "The labelled cases need at least two different outcomes to learn "
-                f"from; they have {sorted(set(labels['outcome'].dropna()))}."
-            )
+        rows = _labelled_rows(labels, rubric)
         answers = np.full((len(texts), len(checks)), np.nan)
         answers[rows] = await self._ask(session, answerer, take(texts, rows), checks)
         self.labels_ = labels
         self.unjudged_, self.dropped_criteria_ = shares, tuple(dropped)
+        checks, answers = await self._written_rounds(
+            session, answerer, texts, rows, checks, answers
+        )
+        await asyncio.to_thread(
+            self._weigh, checks, answers, {}, muted=[], locked=[], unjudged=shares
+        )
+
+    async def _labels(
+        self,
+        session: LLMSession,
+        rubric: Rubric,
+        texts: list[str],
+        y: Labels,
+        teacher: TeacherSpec | None,
+    ) -> pd.DataFrame:
+        """Your labels and the teacher's, with ``sample_weight`` applied."""
+        labels = await label_rows(
+            session, rubric, texts, y, teacher, draws=self.teacher_draws
+        )
+        labels.insert(len(labels.columns) - 1, "sample_weight", 1.0)
+        if (weights := self._fit_weights) is not None:
+            labels["sample_weight"] = weights
+            labels["weight"] = labels["weight"] * weights
+        return labels
+
+    async def _written_rounds(
+        self,
+        session: LLMSession,
+        answerer: tuple[Endpoint, ...],
+        texts: list[str],
+        rows: npt.NDArray[np.intp],
+        checks: list[Check],
+        answers: Floats,
+    ) -> tuple[list[Check], Floats]:
+        """``checks`` and their ``answers``, with each round's written checks added."""
         for round_ in range(1, self._rounds() + 1):
             try:
                 written = await self._write(
-                    session, answerer, texts, rows, checks, answers, round_
+                    session, texts, rows, checks, answers, round_
                 )
             except NoOutputError as error:
                 logger.warning(
@@ -417,9 +423,7 @@ class RubricClassifier(TRLClassifier):
             more = np.full((len(texts), len(written)), np.nan)
             more[rows] = await self._ask(session, answerer, take(texts, rows), written)
             checks, answers = [*checks, *written], np.hstack([answers, more])
-        await asyncio.to_thread(
-            self._weigh, checks, answers, {}, muted=[], locked=[], unjudged=shares
-        )
+        return checks, answers
 
     def _gold_checked(self, y: Labels) -> npt.NDArray[np.intp]:
         """The labelled cases the teacher also judges: a seeded sample of them."""
@@ -466,7 +470,6 @@ class RubricClassifier(TRLClassifier):
     async def _write(
         self,
         session: LLMSession,
-        answerer: tuple[Endpoint, ...],
         texts: list[str],
         rows: npt.NDArray[np.intp],
         checks: list[Check],
@@ -474,25 +477,20 @@ class RubricClassifier(TRLClassifier):
         round_: int,
     ) -> list[Check]:
         """Checks written from the cases the current ones get wrong, out of fold."""
-        rubric = self._policy()
+        rubric = self._rubric()
         codes = outcome_codes(rubric, self.labels_["outcome"], len(texts))[rows]
-        _, out_of_fold = await asyncio.to_thread(
+        scorer, out_of_fold = await asyncio.to_thread(
             self._fit_scorer, checks, answers[rows], codes, {}, rows
         )
-        predicted = decide(out_of_fold, self._oof_cuts(out_of_fold, codes))
-        wrong = np.flatnonzero(predicted != codes)
-        # The worst first: the least probability on the right outcome.
-        wrong = wrong[np.argsort(out_of_fold[wrong, codes[wrong]], kind="stable")]
-        why: list[str] = self.labels_["why"].tolist()
-        mistakes = [
-            Mistake(
-                texts[rows[i]],
-                rubric.names[int(codes[i])],
-                rubric.names[int(predicted[i])],
-                why[rows[i]],
+        if scorer.cv_auc is None:
+            logger.warning(
+                "The generator is shown the cases the model gets wrong among those "
+                "it learned from: too few cases of an outcome for folds."
             )
-            for i in wrong.tolist()
-        ]
+        predicted = decide(out_of_fold, self._oof_cuts(out_of_fold, codes))
+        mistakes = _mistakes(
+            rubric, texts, rows, codes, predicted, out_of_fold, self.labels_["why"]
+        )
         written = await written_checks(
             session,
             self._writer(),
@@ -526,22 +524,9 @@ class RubricClassifier(TRLClassifier):
         unjudged: Mapping[str, float],
     ) -> None:
         """Fit the weights on the labelled, answered cases; set what depends on them."""
-        rubric = self._policy()
+        rubric = self._rubric()
         codes = outcome_codes(rubric, self.labels_["outcome"], len(self.labels_))
-        answered = (
-            ~np.isnan(answers).all(axis=1)
-            if answers.shape[1]
-            else np.ones(len(codes), dtype=bool)
-        )
-        rows = np.flatnonzero((codes != UNLABELLED) & answered)
-        if unasked := int(((codes != UNLABELLED) & ~answered).sum()):
-            logger.warning(
-                f"{unasked} labelled cases are left out: no check was answered for "
-                "them at fit (they had no label then, or every answer failed). Fit "
-                "again to use them."
-            )
-        if len(np.unique(codes[rows])) < 2:
-            raise DataError("The labelled cases need at least two different outcomes.")
+        rows = _fit_rows(codes, answers)
         _warn_if_lopsided(codes[rows], rubric)
         # A locked weight means what it meant at fit only on the fit's scale.
         kept = (self.scorer_.mean, self.scorer_.scale) if locked else None
@@ -550,22 +535,13 @@ class RubricClassifier(TRLClassifier):
         )
         self.scorer_ = scorer
         self.cut_points_ = self._oof_cuts(out_of_fold, codes[rows])
-        frame = to_frame(checks)
-        frame["points"] = POINTS * scorer.coef / scorer.scale
-        frame["used"] = scorer.coef != 0
-        frame["flat"] = answer_spread(answers[rows]) < MIN_SPREAD
-        self.checks_ = frame
-        self.answers_ = pd.DataFrame(answers, columns=pd.Index(frame["id"]))
+        self.checks_ = _checks_frame(checks, scorer, answers[rows])
+        self.answers_ = pd.DataFrame(answers, columns=pd.Index(self.checks_["id"]))
         self.report_ = self._report(
-            rows,
-            codes[rows],
-            out_of_fold,
-            checks,
-            muted=muted,
-            locked=locked,
-            unjudged=unjudged,
+            rows, codes[rows], out_of_fold, checks, muted=muted, locked=locked
         )
-        if not frame["used"].any():
+        self.report_["unjudged"] = dict(unjudged)  # what the teacher could not judge
+        if not self.checks_["used"].any():
             logger.warning(
                 "Every weight is zero, so the model gives every case the same "
                 "outcome. Try more labelled cases or other checks."
@@ -587,7 +563,7 @@ class RubricClassifier(TRLClassifier):
         return fit_ordinal(
             answers,
             codes,
-            n_outcomes=len(self._policy().outcomes),
+            n_outcomes=len(self._rubric().outcomes),
             bounds=bounds,
             Cs=self.Cs,
             cv=self.cv,
@@ -606,75 +582,44 @@ class RubricClassifier(TRLClassifier):
         self,
         rows: npt.NDArray[np.intp],
         codes: Labels,
-        out_of_fold: Floats,
+        proba: Floats,
         checks: list[Check],
         *,
         muted: list[str],
         locked: list[str],
-        unjudged: Mapping[str, float],
     ) -> dict[str, object]:
-        """How well the model agrees with its labels, out of fold, and with what."""
-        rubric = self._policy()
-        names = rubric.names
-        source = self.labels_["source"].to_numpy(dtype=object)
-        second = self.labels_["second"].to_numpy(dtype=object)
-        outcome = self.labels_["outcome"].to_numpy(dtype=object)
-        labelled = self.labels_["outcome"].notna().to_numpy(dtype=bool)
-        drawn = (source == "teacher") & labelled & self.labels_["second"].notna()
-        predicted = decide(out_of_fold, self.cut_points_)
-        by_source = source[rows]
+        """How well the model agrees with its labels, out of fold, and with what.
 
-        def agreement(mask: npt.NDArray[np.bool_]) -> dict[str, object] | None:
-            if not mask.any():
-                return None
-            y, p, proba = codes[mask], predicted[mask], out_of_fold[mask]
-            reach = np.cumsum(proba[:, ::-1], axis=1)[:, ::-1][:, 1:]  # P(>= k)
-            aucs = boundary_aucs(y, reach, len(names))
-            return {
-                "cases": int(mask.sum()),
-                "exact": float((y == p).mean()),
-                "balanced": balanced_accuracy(y, p),
-                "kappa": quadratic_kappa(y, p, len(names)),
-                "boundary_auc": aucs,
-                "mean_boundary_auc": mean_auc(aucs),
-            }
-
-        def shares(kind: str) -> dict[str, float] | None:
-            picked = outcome[(source == kind) & labelled]
-            if not len(picked):
-                return None
-            return {n: float((picked == n).mean()) for n in names}
-
-        used = self.scorer_.coef != 0
+        ``proba`` is out of fold unless there were too few cases of an outcome
+        for folds: then the agreement is under ``"in_sample"``, and
+        ``"out_of_fold"`` is ``None``.
+        """
+        n_outcomes = len(self._rubric().names)
+        predicted = decide(proba, self.cut_points_)
+        source = self.labels_["source"].to_numpy(dtype=object)[rows]
+        agreement = {
+            part: _agreement(codes[mask], predicted[mask], proba[mask], n_outcomes)
+            for part, mask in (
+                ("all", np.ones(len(rows), dtype=bool)),
+                ("gold", source == "gold"),
+                ("teacher", source == "teacher"),
+            )
+        }
+        held_out = self.scorer_.cv_auc is not None
+        vs_labels = self.teacher_vs_labels_
         return {
-            "cases": {
-                "gold": int((source == "gold").sum()),
-                "teacher": int(((source == "teacher") & labelled).sum()),
-                "unlabelled": int((~labelled).sum()),
-            },
-            "out_of_fold": {
-                "all": agreement(np.ones(len(rows), dtype=bool)),
-                "gold": agreement(by_source == "gold"),
-                "teacher": agreement(by_source == "teacher"),
-            },
-            "outcome_shares": {"gold": shares("gold"), "teacher": shares("teacher")},
-            "teacher_consistency": (
-                float((second[drawn] == outcome[drawn]).mean()) if drawn.any() else None
-            ),
-            "unjudged": dict(unjudged),
+            **_label_summary(self.labels_, self._rubric()),
+            "out_of_fold": agreement if held_out else None,
+            **({} if held_out else {"in_sample": agreement}),
             "dropped_criteria": list(self.dropped_criteria_),
             "checks": {
                 "asked": len(checks),
-                "used": int(used.sum()),
+                "used": int((self.scorer_.coef != 0).sum()),
                 "written": sum(c.form == WRITTEN for c in checks),
             },
             "C": self.scorer_.C,
             "cv_auc": self.scorer_.cv_auc,
-            **(
-                {"teacher_vs_labels": self.teacher_vs_labels_}
-                if self.teacher_vs_labels_ is not None
-                else {}
-            ),
+            **({"teacher_vs_labels": vs_labels} if vs_labels is not None else {}),
             "muted": muted,
             "locked": locked,
         }
@@ -728,9 +673,9 @@ class RubricClassifier(TRLClassifier):
         return np.array([classes.index(o) for o in self.outcomes_.tolist()], np.intp)
 
     def _explanations(self, answers: Floats) -> list[Explanation]:
-        rubric = self._policy()
-        checks = from_frame(self.checks_)
+        rubric = self._rubric()
         used = self.checks_["used"].to_numpy(dtype=bool)
+        kept = [(j, c) for j, c in enumerate(from_frame(self.checks_)) if used[j]]
         points = POINTS * self.scorer_.contributions(answers)
         proba = self.scorer_.proba(answers)
         outcomes = decide(proba, self.cut_points_)
@@ -739,23 +684,9 @@ class RubricClassifier(TRLClassifier):
             name: float(POINTS * bound)
             for name, bound in zip(rubric.names[1:], bounds, strict=True)
         }
-        dropped = self.dropped_criteria_
         explanations: list[Explanation] = []
         for i in range(len(answers)):
-            by_check = {
-                c.id: float(points[i, j]) for j, c in enumerate(checks) if used[j]
-            }
-            reasons: dict[str, float] = {}
-            unanswered: dict[str, bool] = {}
-            for j, check in enumerate(checks):
-                if not used[j]:
-                    continue
-                reasons[check.group] = (
-                    reasons.get(check.group, 0.0) + by_check[check.id]
-                )
-                missing = bool(np.isnan(answers[i, j]))
-                unanswered[check.group] = unanswered.get(check.group, True) and missing
-            ordered = dict(sorted(reasons.items(), key=lambda kv: -abs(kv[1])))
+            by_check, reasons, unanswered = _reasons(kept, points[i], answers[i])
             baseline = 0.0
             explanations.append(
                 Explanation(
@@ -763,15 +694,12 @@ class RubricClassifier(TRLClassifier):
                     probabilities={
                         n: float(p) for n, p in zip(rubric.names, proba[i], strict=True)
                     },
-                    points=baseline + sum(ordered.values()),
+                    points=baseline + sum(reasons.values()),
                     baseline=baseline,
                     cutoffs=cutoffs,
-                    reasons=ordered,
+                    reasons=reasons,
                     checks=by_check,
-                    unassessed=(
-                        *dropped,
-                        *(g for g, gone in unanswered.items() if gone),
-                    ),
+                    unassessed=(*self.dropped_criteria_, *unanswered),
                 )
             )
         return explanations
@@ -781,49 +709,66 @@ class RubricClassifier(TRLClassifier):
     def _fit_plan(
         self, texts: list[str], y: Labels, classes: Classes
     ) -> list[UsageRecord]:
-        rubric = self._policy()
+        rubric = self._rubric()
         answerer = self._models("answerer", "answer")
         checks = self._starting_checks(rubric, ())
-        planned: list[UsageRecord] = []
+        return [
+            *self._teacher_plan(rubric, texts, y),
+            estimate_answers(answerer, texts, [c.question for c in checks]),
+            *self._generator_plan(rubric, texts, answerer, len(checks)),
+        ]
+
+    def _teacher_plan(
+        self, rubric: Rubric, texts: list[str], y: Labels
+    ) -> list[UsageRecord]:
+        """The teacher's calls: a draw per unlabelled case, one per checked label."""
         asked = int((y == UNLABELLED).sum())
         checked = len(self._gold_checked(y))
         teacher = resolve_teacher(self.teacher) if self.teacher is not None else None
-        if asked + checked and teacher is not None and not callable(teacher):
-            prompt = (
-                text_tokens(TEACHER_INSTRUCTIONS)
-                + text_tokens(rubric_block(rubric))
-                + mean_tokens(texts)
+        if not asked + checked or teacher is None or callable(teacher):
+            return []
+        prompt = (
+            text_tokens(TEACHER_INSTRUCTIONS)
+            + text_tokens(rubric_block(rubric))
+            + mean_tokens(texts)
+        )
+        return [
+            estimate_generations(
+                teacher,
+                prompt,
+                calls=asked * self.teacher_draws + checked,
+                role="teacher",
+                reply_tokens=TEACHER_REPLY_TOKENS,
             )
-            calls = asked * self.teacher_draws + checked
-            planned.append(
-                estimate_generations(
-                    teacher,
-                    prompt,
-                    calls=calls,
-                    role="teacher",
-                    reply_tokens=TEACHER_REPLY_TOKENS,
-                )
-            )
-        planned.append(estimate_answers(answerer, texts, [c.question for c in checks]))
-        if rounds := self._rounds():
-            prompt = (
-                text_tokens(rubric_block(rubric))
-                + _SHOWN_TOKENS * mean_tokens(texts)
-                + (len(checks) + rounds * CHECKS_PER_ROUND) * QUESTION_TOKENS
-            )
-            planned += [
-                estimate_generations(
-                    self._writer(),
-                    prompt,
-                    calls=rounds,
-                    role="generator",
-                    reply_tokens=writer_reply_tokens(CHECKS_PER_ROUND),
-                ),
-                estimate_answers(
-                    answerer, texts, [QUESTION_TOKENS] * CHECKS_PER_ROUND, times=rounds
-                ),
-            ]
-        return planned
+        ]
+
+    def _generator_plan(
+        self,
+        rubric: Rubric,
+        texts: list[str],
+        answerer: tuple[Endpoint, ...],
+        n_checks: int,
+    ) -> list[UsageRecord]:
+        """Each round's call to the generator, and the answers to what it writes."""
+        if not (rounds := self._rounds()):
+            return []
+        prompt = (
+            text_tokens(rubric_block(rubric))
+            + _SHOWN_TOKENS * mean_tokens(texts)
+            + (n_checks + rounds * CHECKS_PER_ROUND) * QUESTION_TOKENS
+        )
+        return [
+            estimate_generations(
+                self._writer(),
+                prompt,
+                calls=rounds,
+                role="generator",
+                reply_tokens=writer_reply_tokens(CHECKS_PER_ROUND),
+            ),
+            estimate_answers(
+                answerer, texts, [QUESTION_TOKENS] * CHECKS_PER_ROUND, times=rounds
+            ),
+        ]
 
     def _predict_plan(self, texts: list[str]) -> list[UsageRecord]:
         answerer = self._models("answerer", "answer")
@@ -835,7 +780,7 @@ class RubricClassifier(TRLClassifier):
         checks = from_frame(self.checks_)
         return [c.question for c, u in zip(checks, used, strict=True) if u]
 
-    def _policy(self) -> Rubric:
+    def _rubric(self) -> Rubric:
         if self.rubric is None:
             raise ValueError(
                 "RubricClassifier needs rubric=Rubric(text=..., outcomes=..., "
@@ -878,7 +823,7 @@ class RubricClassifier(TRLClassifier):
 
     def _summary(self) -> Mapping[str, object]:
         return {
-            "outcomes": list(self._policy().names),
+            "outcomes": list(self._rubric().names),
             "checks": self.checks_[["id", "group", "points", "used"]].to_dict(
                 "records"
             ),
@@ -950,3 +895,173 @@ def _check_ids(checks: Sequence[Check], rubric: Rubric) -> None:
     taken = any(c.group == RUBRIC_GROUP and c.form != "rubric" for c in checks)
     if taken or RUBRIC_GROUP in {c.id for c in rubric.criteria}:
         raise ValueError(f"The id {RUBRIC_GROUP!r} is kept for whole-rubric checks.")
+
+
+def _droppable(
+    labels: pd.DataFrame, rubric: Rubric
+) -> tuple[dict[str, float], list[str]]:
+    """Per criterion, the share of the teacher's cases it could not judge.
+
+    Also the criteria dropped for it, if the teacher labelled enough cases.
+    """
+    shares = unjudged_shares(labels, rubric)
+    judged = int(((labels["source"] == "teacher") & labels["outcome"].notna()).sum())
+    dropped = [cid for cid, share in shares.items() if share > UNJUDGED_SHARE]
+    if dropped and judged < MIN_JUDGED:
+        logger.warning(
+            f"The teacher could not judge criteria {dropped} on most of its "
+            f"{judged} cases; they are kept, since fewer than {MIN_JUDGED} "
+            "cases cannot show a criterion is unjudgeable."
+        )
+        return shares, []
+    if dropped:
+        logger.warning(
+            f"The teacher could not judge criteria {dropped} on more than "
+            f"{UNJUDGED_SHARE:.0%} of the cases; their checks are dropped."
+        )
+    return shares, dropped
+
+
+def _labelled_rows(labels: pd.DataFrame, rubric: Rubric) -> npt.NDArray[np.intp]:
+    """The cases with an outcome, which must have at least two between them."""
+    codes = outcome_codes(rubric, labels["outcome"], len(labels))
+    rows = np.flatnonzero(codes != UNLABELLED)
+    if len(np.unique(codes[rows])) < 2:
+        raise DataError(
+            "The labelled cases need at least two different outcomes to learn "
+            f"from; they have {sorted(set(labels['outcome'].dropna()))}."
+        )
+    return rows
+
+
+def _fit_rows(codes: Labels, answers: Floats) -> npt.NDArray[np.intp]:
+    """The labelled cases with an answer to some check, the rows weights fit on."""
+    answered = (
+        ~np.isnan(answers).all(axis=1)
+        if answers.shape[1]
+        else np.ones(len(codes), dtype=bool)
+    )
+    rows = np.flatnonzero((codes != UNLABELLED) & answered)
+    if unasked := int(((codes != UNLABELLED) & ~answered).sum()):
+        logger.warning(
+            f"{unasked} labelled cases are left out: no check was answered for "
+            "them at fit (they had no label then, or every answer failed). Fit "
+            "again to use them."
+        )
+    if len(np.unique(codes[rows])) < 2:
+        raise DataError("The labelled cases need at least two different outcomes.")
+    return rows
+
+
+def _checks_frame(
+    checks: list[Check], scorer: OrdinalScorer, answers: Floats
+) -> pd.DataFrame:
+    """The checks as ``checks_``, with their points and whether each is used.
+
+    ``flat`` marks a check too flat on ``answers`` (the training rows') to say
+    anything.
+    """
+    frame = to_frame(checks)
+    frame["points"] = POINTS * scorer.coef / scorer.scale
+    frame["used"] = scorer.coef != 0
+    frame["flat"] = answer_spread(answers) < MIN_SPREAD
+    return frame
+
+
+def _agreement(
+    y: Labels, predicted: Labels, proba: Floats, n_outcomes: int
+) -> dict[str, object] | None:
+    """How well ``predicted`` and ``proba`` agree with ``y``; ``None`` with no rows."""
+    if not len(y):
+        return None
+    reach = np.cumsum(proba[:, ::-1], axis=1)[:, ::-1][:, 1:]  # P(>= k)
+    aucs = boundary_aucs(y, reach, n_outcomes)
+    return {
+        "cases": len(y),
+        "exact": float((y == predicted).mean()),
+        "balanced": balanced_accuracy(y, predicted),
+        "kappa": quadratic_kappa(y, predicted, n_outcomes),
+        "boundary_auc": aucs,
+        "mean_boundary_auc": mean_auc(aucs),
+    }
+
+
+def _label_summary(labels: pd.DataFrame, rubric: Rubric) -> dict[str, object]:
+    """The report's part on the labels.
+
+    How many cases have each source, each outcome's share by source, and how
+    often the teacher's two draws agree.
+    """
+    source = labels["source"].to_numpy(dtype=object)
+    outcome = labels["outcome"].to_numpy(dtype=object)
+    labelled = labels["outcome"].notna().to_numpy(dtype=bool)
+    drawn = (source == "teacher") & labelled & labels["second"].notna().to_numpy()
+    second = labels["second"].to_numpy(dtype=object)
+    return {
+        "cases": {
+            "gold": int((source == "gold").sum()),
+            "teacher": int(((source == "teacher") & labelled).sum()),
+            "unlabelled": int((~labelled).sum()),
+        },
+        "outcome_shares": {
+            kind: _shares(outcome[(source == kind) & labelled], rubric)
+            for kind in ("gold", "teacher")
+        },
+        "teacher_consistency": (
+            float((second[drawn] == outcome[drawn]).mean()) if drawn.any() else None
+        ),
+    }
+
+
+def _shares(
+    outcomes: npt.NDArray[np.object_], rubric: Rubric
+) -> dict[str, float] | None:
+    """Each outcome's share of ``outcomes``; ``None`` if there are none."""
+    if not len(outcomes):
+        return None
+    return {name: float((outcomes == name).mean()) for name in rubric.names}
+
+
+def _reasons(
+    kept: Sequence[tuple[int, Check]], points: Floats, answers: Floats
+) -> tuple[dict[str, float], dict[str, float], tuple[str, ...]]:
+    """One case's points by check, and by criterion (largest effect first).
+
+    Also the criteria none of whose checks the case answered.
+    """
+    by_check = {c.id: float(points[j]) for j, c in kept}
+    reasons: dict[str, float] = {}
+    unanswered: dict[str, bool] = {}
+    for j, check in kept:
+        reasons[check.group] = reasons.get(check.group, 0.0) + by_check[check.id]
+        missing = bool(np.isnan(answers[j]))
+        unanswered[check.group] = unanswered.get(check.group, True) and missing
+    ordered = dict(sorted(reasons.items(), key=lambda kv: -abs(kv[1])))
+    return by_check, ordered, tuple(g for g, gone in unanswered.items() if gone)
+
+
+def _mistakes(
+    rubric: Rubric,
+    texts: list[str],
+    rows: npt.NDArray[np.intp],
+    codes: Labels,
+    predicted: Labels,
+    proba: Floats,
+    why: pd.Series,
+) -> list[Mistake]:
+    """The cases of ``rows`` predicted wrong, least sure of the right one first.
+
+    ``codes``, ``predicted`` and ``proba`` have one entry per row of ``rows``.
+    """
+    wrong = np.flatnonzero(predicted != codes)
+    wrong = wrong[np.argsort(proba[wrong, codes[wrong]], kind="stable")]
+    reasons: list[str] = why.tolist()
+    return [
+        Mistake(
+            texts[rows[i]],
+            rubric.names[int(codes[i])],
+            rubric.names[int(predicted[i])],
+            reasons[rows[i]],
+        )
+        for i in wrong.tolist()
+    ]

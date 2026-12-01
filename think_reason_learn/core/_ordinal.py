@@ -191,14 +191,8 @@ def fit_ordinal(
             standardise=standardise,
         )
 
-    folds = _n_folds(cv, y, k)
-    if folds < 2:
-        logger.warning(
-            "Too few rows of an outcome for folds; fitting once, so the reported "
-            "agreement is on rows the model learned from."
-        )
-        scorer = fitted(slice(None), Cs[len(Cs) // 2])
-        return scorer, scorer.proba(answers)
+    if (folds := _n_folds(cv, y, k)) < 2:
+        return _fitted_once(fitted, answers, Cs)
     splitter = StratifiedKFold(folds, shuffle=True, random_state=random_state)
     splits = stratified_folds(splitter, answers, y)
     auc, c, out_of_fold = _best_c(fitted, answers, y, k, Cs, splits)
@@ -476,6 +470,18 @@ def _auc(scores: Floats, positive: npt.NDArray[np.bool_]) -> float | None:
     if positive.all() or not positive.any():
         return None
     return _sklearn.roc_auc(positive, scores)
+
+
+def _fitted_once(
+    fitted: Callable[[Rows, float], OrdinalScorer], answers: Floats, Cs: Sequence[float]
+) -> tuple[OrdinalScorer, Floats]:
+    """The middle ``C`` fitted on every row, with the rows' own probabilities."""
+    logger.warning(
+        "Too few rows of an outcome for folds; fitting once, so the reported "
+        "agreement is on rows the model learned from."
+    )
+    scorer = fitted(slice(None), Cs[len(Cs) // 2])
+    return scorer, scorer.proba(answers)
 
 
 def _allowed(bounds: Bounds | None, answers: Floats, min_spread: float) -> Bounds:

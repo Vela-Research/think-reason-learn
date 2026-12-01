@@ -10,13 +10,14 @@ import numpy.typing as npt
 import pytest
 from sklearn.linear_model import LogisticRegression
 
-from think_reason_learn.core._ordinal import OrdinalScorer, fit_ordinal
 from think_reason_learn.core._ordinal import (
+    OrdinalScorer,
     _fit_once,
     balanced_cuts,
     boundary_aucs,
     decide,
     decision_bounds,
+    fit_ordinal,
     ordinal_loss,
     quadratic_kappa,
 )

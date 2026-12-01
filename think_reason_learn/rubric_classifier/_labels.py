@@ -152,28 +152,9 @@ async def label_rows(
         for c in codes.tolist()
     ]
     if teacher is not None and len(asked):
-        cases = take(texts, asked)
-        first = await verdicts(session, teacher, rubric, cases, draw=0)
-        second = (
-            await verdicts(session, teacher, rubric, cases, draw=1)
-            if draws > 1
-            else [None] * len(cases)
-        )
-        for i, one, two in zip(asked.tolist(), first, second, strict=True):
-            rows[i] = _teacher_row(one, two)
-        failures = [v for v in first if isinstance(v, str)]
-        if len(failures) == len(cases):
-            raise NoOutputError(
-                f"The teacher gave no usable verdict for any of the {len(cases)} "
-                f"cases. {most_common(failures)}",
-                reasons=tuple(failures),
-            )
-        if failures:
-            logger.warning(
-                f"The teacher gave no usable verdict for {len(failures)} of "
-                f"{len(cases)} cases; they are left out of the fit (see the "
-                f"failure column). {most_common(failures)}"
-            )
+        taught = await _taught_rows(session, rubric, take(texts, asked), teacher, draws)
+        for i, row in zip(asked.tolist(), taught, strict=True):
+            rows[i] = row
     return pd.DataFrame(rows, columns=pd.Index(COLUMNS))
 
 
@@ -192,35 +173,18 @@ async def verdicts(
     draw: int,
 ) -> list[TeacherVerdict | str]:
     """The teacher's verdict on each case, or why it gave none usable."""
-    models: tuple[Endpoint, ...] = () if callable(teacher) else teacher
-
-    async def one(case: str) -> TeacherVerdict | str:
-        if callable(teacher):
-            return _checked(await asyncio.to_thread(teacher, rubric, case), rubric)
-        try:
-            reply = await session.generate(
-                models,
-                case_prompt(case),
-                role="teacher",
-                schema=_Verdict,
-                instructions=TEACHER_INSTRUCTIONS,
-                prefix=rubric_block(rubric),
-                draw=draw,
-                reply_tokens=TEACHER_REPLY_TOKENS,
-            )
-        except NoOutputError as error:
-            return "; ".join(error.reasons) or str(error)
-        return _verdict(reply, rubric)
-
     # The rubric is the prefix of every call, and a model can only read it from its
     # cache once a call has written it: calls sent all at once would each pay for the
     # whole rubric. So one case goes first, then the rest together.
     first: list[TeacherVerdict | str] = []
     if len(cases) > 1 and not callable(teacher):
-        first = [await one(cases[0])]
+        first = [await _verdict_of(session, teacher, rubric, cases[0], draw)]
     try:
         async with asyncio.TaskGroup() as group:  # the first error cancels the rest
-            tasks = [group.create_task(one(case)) for case in cases[len(first) :]]
+            tasks = [
+                group.create_task(_verdict_of(session, teacher, rubric, case, draw))
+                for case in cases[len(first) :]
+            ]
     except BaseExceptionGroup as errors:
         raise errors.exceptions[0] from None
     return first + [task.result() for task in tasks]
@@ -352,21 +316,9 @@ async def _topped_up(
         for name in rubric.names
         if outcomes.count(name) < min_per_outcome
     }
-    screened = dict.fromkeys(rubric.names, 0)
-    kept: list[pd.DataFrame] = []
-    order: list[int] = rng.permutation(len(pool)).tolist()
-    while short and order:
-        size = max(_POOL_BATCH, sum(short.values()) * len(rubric.names))
-        batch, order = [pool[i] for i in order[:size]], order[size:]
-        for name in short:
-            screened[name] += len(batch)
-        codes = np.full(len(batch), UNLABELLED, dtype=np.intp)
-        rows = await label_rows(session, rubric, batch, codes, teacher, draws=draws)
-        rows.insert(0, "case", batch)
-        found: list[object] = rows["outcome"].tolist()
-        kept.append(rows[[o in short for o in found]])
-        short = {name: n - found.count(name) for name, n in short.items()}
-        short = {name: n for name, n in short.items() if n > 0}
+    kept, screened, short = await _from_pool(
+        session, rubric, pool, teacher, draws, short, rng
+    )
     if short:
         logger.warning(
             f"The pool ran out before every outcome had {min_per_outcome} labels: "
@@ -456,3 +408,92 @@ class _Verdict(BaseModel):
     criteria: list[str] = []
     unjudged: list[str] = []
     why: str = ""
+
+
+async def _taught_rows(
+    session: LLMSession,
+    rubric: Rubric,
+    cases: Sequence[str],
+    teacher: TeacherSpec,
+    draws: int,
+) -> list[list[object]]:
+    """The teacher's row for each case.
+
+    Raises:
+        NoOutputError: The teacher gave no usable verdict for any case.
+    """
+    first = await verdicts(session, teacher, rubric, cases, draw=0)
+    second = (
+        await verdicts(session, teacher, rubric, cases, draw=1)
+        if draws > 1
+        else [None] * len(cases)
+    )
+    failures = [v for v in first if isinstance(v, str)]
+    if len(failures) == len(cases):
+        raise NoOutputError(
+            f"The teacher gave no usable verdict for any of the {len(cases)} "
+            f"cases. {most_common(failures)}",
+            reasons=tuple(failures),
+        )
+    if failures:
+        logger.warning(
+            f"The teacher gave no usable verdict for {len(failures)} of "
+            f"{len(cases)} cases; they are left out of the fit (see the "
+            f"failure column). {most_common(failures)}"
+        )
+    return [_teacher_row(one, two) for one, two in zip(first, second, strict=True)]
+
+
+async def _verdict_of(
+    session: LLMSession, teacher: TeacherSpec, rubric: Rubric, case: str, draw: int
+) -> TeacherVerdict | str:
+    """The teacher's verdict on one case, or why it gave none usable."""
+    if callable(teacher):
+        return _checked(await asyncio.to_thread(teacher, rubric, case), rubric)
+    try:
+        reply = await session.generate(
+            teacher,
+            case_prompt(case),
+            role="teacher",
+            schema=_Verdict,
+            instructions=TEACHER_INSTRUCTIONS,
+            prefix=rubric_block(rubric),
+            draw=draw,
+            reply_tokens=TEACHER_REPLY_TOKENS,
+        )
+    except NoOutputError as error:
+        return "; ".join(error.reasons) or str(error)
+    return _verdict(reply, rubric)
+
+
+async def _from_pool(
+    session: LLMSession,
+    rubric: Rubric,
+    pool: Sequence[str],
+    teacher: TeacherSpec,
+    draws: int,
+    short: dict[str, int],
+    rng: np.random.Generator,
+) -> tuple[list[pd.DataFrame], dict[str, int], dict[str, int]]:
+    """Pool cases of the ``short`` outcomes, labelled in shuffled batches.
+
+    Batches go on until each outcome has enough or the pool runs out. Also
+    returns how many pool cases were labelled for each outcome, and what is
+    still short.
+    """
+    screened = dict.fromkeys(rubric.names, 0)
+    kept: list[pd.DataFrame] = []
+    order: list[int] = rng.permutation(len(pool)).tolist()
+    while short and order:
+        size = max(_POOL_BATCH, sum(short.values()) * len(rubric.names))
+        batch, order = [pool[i] for i in order[:size]], order[size:]
+        for name in short:
+            screened[name] += len(batch)
+        codes = np.full(len(batch), UNLABELLED, dtype=np.intp)
+        rows = await label_rows(session, rubric, batch, codes, teacher, draws=draws)
+        rows.insert(0, "case", batch)
+        found: list[object] = rows["outcome"].tolist()
+        kept.append(rows[[o in short for o in found]])
+        short = {n: left - found.count(n) for n, left in short.items()}
+        short = {n: left for n, left in short.items() if left > 0}
+    return kept, screened, short

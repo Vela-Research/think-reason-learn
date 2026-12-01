@@ -28,6 +28,12 @@ from think_reason_learn.llm._adapters import Reply, _http
 from think_reason_learn.policy_induction import PolicyInduction
 from think_reason_learn.reasoned_rule_mining import ReasonedRuleMining
 from think_reason_learn.rrf import RRF
+from think_reason_learn.rubric_classifier import (
+    Criterion,
+    Outcome,
+    Rubric,
+    RubricClassifier,
+)
 from think_reason_learn.testing import FakeLLM, GenerateRequest, fake_llms
 
 type Handler = Callable[[httpx2.Request], httpx2.Response]
@@ -43,6 +49,12 @@ _X = [
     for i in range(80)
 ]
 _Y = ["good" if i % 2 else "bad" for i in range(80)]
+
+_RUBRIC = Rubric(
+    "Is the founder good at building companies?",
+    (Outcome("bad"), Outcome("good")),
+    (Criterion("C1", "The founder is good at building companies.", "positive"),),
+)
 
 _MODELS: dict[str, Make] = {
     "rrf": lambda: RRF(task="t", generator=_WRITER, answerer=_JUDGE, n_prompts=3, cv=2),
@@ -82,6 +94,15 @@ _MODELS: dict[str, Make] = {
         n_samples=20,
         cv=2,
         pos_label="good",
+    ),
+    "rubric": lambda: RubricClassifier(_RUBRIC, answerer=_JUDGE, cv=2),
+    "rubric-taught": lambda: RubricClassifier(
+        _RUBRIC,
+        answerer=_JUDGE,
+        teacher=_WRITER,
+        generator=_WRITER,
+        teacher_check=10,
+        cv=2,
     ),
     "gptree": lambda: GPTree(
         task="t", generator=_WRITER, answerer=_JUDGE, use_critic=True
@@ -206,6 +227,16 @@ def _writer() -> FakeLLM:
             return {"rules": [f"Rule {next(ids)}." for _ in range(5)]}
         if "rule" in fields:
             return {"reasoning": "r", "rule": f"IF fact {next(ids)} THEN good"}
+        if "checks" in fields:
+            return {
+                "checks": [
+                    {"text": f"Fact {next(ids)} holds.", "kind": "positive"}
+                    for _ in range(3)
+                ]
+            }
+        if "outcome" in fields:
+            good = "good" in request.prompt
+            return {"outcome": "good" if good else "bad", "why": "It says so."}
         if "conditions" in fields:
             return {
                 "conditions": [

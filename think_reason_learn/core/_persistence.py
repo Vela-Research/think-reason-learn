@@ -7,8 +7,8 @@ JSON, and the only objects it builds are this library's data classes, numpy
 arrays and pandas frames. Network weights go in a file of their own.
 
 The file is strict JSON, so any reader can parse it: NaN and infinities are
-written as tagged values (and as ``null`` in the summary). Files written before,
-with bare ``NaN``, still load.
+written as tagged values (and as ``null`` in the summary). That tag is new in
+format 2; format 1 files, with bare ``NaN``, still load.
 """
 
 from __future__ import annotations
@@ -33,8 +33,11 @@ from think_reason_learn.llm._cache import JSON
 
 logger = logging.getLogger(__name__)
 
-FORMAT: Final = 1
-"""The save format; ``load`` reads only this one."""
+FORMAT: Final = 2
+"""The save format ``save`` writes. 2 added the tag for NaN and infinities."""
+
+_READS: Final = (1, 2)
+"""The save formats ``load`` reads: format 1 files hold bare ``NaN`` instead."""
 
 _TAG: Final = "__trl__"
 """Marks a JSON object that stands for a tuple, array, frame, data class, or a
@@ -93,7 +96,7 @@ class Persistable:
 
     @classmethod
     def load(cls, path: str | PathLike[str]) -> Self:
-        """Load a model saved with ``save``, by this version or another of format 1.
+        """Load a model saved with ``save``, in save format 1 or 2.
 
         Loading runs no code from the file. The file does name the models the
         model calls and their servers: check ``get_params()`` before predicting
@@ -207,10 +210,10 @@ def _document(folder: Path, name: str) -> dict[str, JSON]:
             )
         raise FileNotFoundError(f"No model.json in {folder}.")
     document: JSON = json.loads(file.read_text(encoding="utf-8"))
-    if not isinstance(document, dict) or document.get("format") != FORMAT:
+    if not isinstance(document, dict) or document.get("format") not in _READS:
         raise DataError(
-            f"{file} is not in save format {FORMAT}, which this version reads: load "
-            "it with the version that saved it, or fit the model again."
+            f"{file} is not in save format 1 or {FORMAT}, which this version reads: "
+            "load it with the version that saved it, or fit the model again."
         )
     if document.get("class") != name:
         raise TypeError(f"{folder} holds a {document.get('class')}, not a {name}.")

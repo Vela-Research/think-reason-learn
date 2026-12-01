@@ -3,8 +3,9 @@ Changelog
 
 0.5.0 (unreleased)
 ------------------
-Decisions with ordered outcomes from a written rubric. This is the policy work first tagged 0.4.0 to 0.4.4, which
-never reached PyPI, renamed and reworked after review.
+Decisions with ordered outcomes from a written rubric. The module is new: no released version had it. It grew out of
+policy work on an unreleased branch, renamed and reworked after review; where a line below says "before", it means
+that branch.
 
 - ``think_reason_learn.rubric_classifier``: decisions with 2 to 4 ordered outcomes (``NO < MAYBE < YES``) from a
   written rubric, labelled cases, or both. ``RubricClassifier(rubric, answerer=..., teacher=..., generator=...)``
@@ -18,10 +19,11 @@ never reached PyPI, renamed and reworked after review.
   ``expert_questions`` holds checks of your own (a ``Criterion``, or a text), and the cost cap is
   ``config_context(max_cost_usd=...)``. The template that judges by the whole rubric is ``"rubric"``, and the
   teacher's agreement with your labels is ``report_["teacher_vs_labels"]``.
-- Labels must be outcome names. A number is refused, even ``1`` for an outcome named ``"1"``: 0.4.x read numbers as
-  the outcomes in alphabetical order, so ``y = [0, 1, 2]`` meaning ``NO, MAYBE, YES`` was learned as ``MAYBE, NO,
-  YES``, without a warning. ``cross_val_predict(method="predict_proba")``, which numbers the labels it sees, now says
-  why it cannot be used, where it raised ``IndexError`` when an outcome was missing.
+- Labels must be outcome names. A number is refused, even ``1`` for an outcome named ``"1"``: the branch read numbers
+  as the outcomes in alphabetical order, so ``y = [0, 1, 2]`` meaning ``NO, MAYBE, YES`` was learned as ``MAYBE, NO,
+  YES``, without a warning. For the same reason ``cross_val_predict(method="predict_proba")``, which numbers the
+  labels it sees, is always refused, even when every outcome is present, with an error that says what to use
+  instead: ``cross_val_predict`` with ``method="predict"``, ``cross_validate``, or scorers such as ``"roc_auc_ovr"``.
 - When an outcome has too few cases for folds, ``report_["out_of_fold"]`` is ``None`` and the agreement, measured on
   the cases the model learned from, is under ``"in_sample"``; the generator warns that the mistakes it is shown are
   from those cases too. Before, in-sample numbers were reported as out of fold.
@@ -31,7 +33,9 @@ never reached PyPI, renamed and reworked after review.
   for a case, and ``label_cases`` and ``fit`` raise ``NoOutputError`` with the most common reason when it gave none.
 - ``write_instructions()`` on a model that takes no instructions raises ``NotImplementedError`` before looking for a
   generator.
-- ``save`` writes strict JSON: NaN and infinities are tagged values (``null`` in the summary). Older files still load.
+- ``save`` writes strict JSON: NaN and infinities are tagged values (``null`` in the summary). Files are now in save
+  format 2. 0.5 still loads format 1 files, saved by 0.3 and 0.4; 0.4 and earlier refuse a format 2 file with a
+  save-format error, so load it with 0.5 or later.
 - ``scipy`` is a declared dependency; it was used directly but came in only through scikit-learn.
 
 0.4.0

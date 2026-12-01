@@ -96,8 +96,23 @@ def test_another_format_is_refused_and_another_version_warned(
     RRF.load(folder)
     assert "saved by think-reason-learn 0.0.1" in caplog.text
     file.write_text(json.dumps({**document, "format": FORMAT + 1}))
-    with pytest.raises(DataError, match=f"save format {FORMAT}"):
+    with pytest.raises(DataError, match=f"save format 1 or {FORMAT}"):
         RRF.load(folder)
+
+
+def test_a_format_1_file_with_bare_nan_still_loads(
+    generic_fakes: tuple[FakeLLM, FakeLLM],
+    founders: tuple[list[str], list[str]],
+    tmp_path: Path,
+) -> None:
+    folder = _saved_rrf(founders, tmp_path)
+    file = folder / "model.json"
+    document = json.loads(file.read_text())
+    assert document["format"] == 2
+    document["fitted"]["threshold_"] = float("inf")  # written bare, as format 1 did
+    file.write_text(json.dumps({**document, "format": 1}))
+    assert "Infinity" in file.read_text()
+    assert RRF.load(folder).threshold_ == float("inf")
 
 
 def _saved_rrf(founders: tuple[list[str], list[str]], tmp_path: Path) -> Path:

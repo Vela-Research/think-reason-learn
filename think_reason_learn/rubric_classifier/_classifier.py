@@ -125,6 +125,11 @@ class RubricClassifier(TRLClassifier):
     ``predict_proba``'s columns follow it; ``outcomes_`` holds them lowest
     first, as the rubric orders them.
 
+    Labels are outcome names, never numbers, so scikit-learn's
+    ``cross_val_predict(method="predict_proba")``, which numbers the labels it
+    sees, is refused. ``cross_val_predict`` with ``method="predict"``,
+    ``cross_validate`` and scorers such as ``"roc_auc_ovr"`` work.
+
     Args:
         rubric: The rubric: its text, its ordered outcomes and its criteria.
         answerer: Model(s) that answer the checks. Defaults to Jev.

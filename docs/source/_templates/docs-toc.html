@@ -1,4 +1,12 @@
-<nav class="docs-toc" aria-label="Documentation">
-  <p class="docs-toc-title"><a href="{{ pathto(root_doc) }}">Documentation</a></p>
-  {{ toctree(maxdepth=2, collapse=True, includehidden=True, titles_only=True) }}
+<nav class="trl-side" aria-label="Site">
+  <a class="trl-nav" href="https://thinkreasonlearn.com/"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 7 8 2.5 13.5 7v6.5h-4v-4h-3v4h-4z"/></svg>Home</a>
+  <a class="trl-nav" href="https://thinkreasonlearn.com/models"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.8 13.5 5v6L8 14.2 2.5 11V5zM2.5 5 8 8.2 13.5 5M8 8.2v6"/></svg>Models</a>
+  <a class="trl-nav" href="https://thinkreasonlearn.com/benchmarks"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13.5V9M6.5 13.5V5M10 13.5V7.5M13.5 13.5V2.5"/></svg>Benchmarks</a>
+  <a class="trl-nav" href="{{ pathto(root_doc) }}" aria-current="page"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 3h4A1.5 1.5 0 0 1 8 4.5V13a1.5 1.5 0 0 0-1.5-1.5h-4zM13.5 3h-4A1.5 1.5 0 0 0 8 4.5V13a1.5 1.5 0 0 1 1.5-1.5h4z"/></svg>Docs</a>
+  <div class="docs-toc" aria-label="Documentation pages">
+    {{ toctree(maxdepth=2, collapse=True, includehidden=True, titles_only=True) }}
+  </div>
+  <a class="trl-nav" href="https://thinkreasonlearn.com/research"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2h5.5L12 4.5V14H4zM9.5 2v2.5H12M6 8h4M6 10.5h4"/></svg>Research</a>
+  <a class="trl-nav" href="https://thinkreasonlearn.com/guides"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5v13M3 3h8l2 2-2 2H3zM13 8.5H5l-2 2 2 2h8z"/></svg>Guides</a>
+  <a class="trl-nav" href="https://thinkreasonlearn.com/team"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 7a2.2 2.2 0 1 0 0-4.4A2.2 2.2 0 0 0 6 7zM2 13.5c.4-2.3 2-3.7 4-3.7s3.6 1.4 4 3.7M11 7.2a1.9 1.9 0 1 0 0-3.8M11.5 9.9c1.4.3 2.4 1.5 2.7 3.3"/></svg>Team</a>
 </nav>

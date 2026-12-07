@@ -10,14 +10,18 @@ https://www.sphinx-doc.org/en/master/usage/configuration.html#project-informatio
 
 import os
 import sys
+import tomllib
 from datetime import date
 
 sys.path.insert(0, os.path.abspath("../.."))
 
-project = "Think Reason Learn"
+project = "Think-Reason-Learn"
 copyright = f"{date.today().year}, Vela Research"
 author = "Vela Research"
-release = "0.4.0"
+# From pyproject.toml, so the docs a release builds name the version on PyPI.
+_pyproject = os.path.join(os.path.dirname(__file__), "..", "..", "pyproject.toml")
+with open(_pyproject, "rb") as f:
+    release = tomllib.load(f)["project"]["version"]
 
 # -- General configuration ---------------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#general-configuration
@@ -120,8 +124,12 @@ html_css_files = ["trl-fonts.css", "trl-theme.css"]
 # Custom JavaScript to make external links open in new tabs
 html_js_files = [
     "external_links.js",
+    "trl-copy.js",
 ]
-html_title = "Think, Reason, Learn docs"
+# Served at thinkreasonlearn.com/docs/: every page gets its canonical address there.
+html_favicon = "_static/trl-mark.svg"
+html_baseurl = "https://thinkreasonlearn.com/docs/"
+html_title = "Think-Reason-Learn (TRL) docs"
 html_show_sourcelink = False
 html_sidebars = {"**": ["docs-toc.html"]}
 html_short_title = "TRL"
@@ -129,21 +137,12 @@ html_theme_options = {
     "logo": {
         "image_light": "_static/trl-mark.svg",
         "image_dark": "_static/trl-mark-dark.svg",
-        "text": "Think, Reason, Learn",
-        "alt_text": "Think, Reason, Learn home",
+        "text": "Think-Reason-Learn",
+        "alt_text": "Think-Reason-Learn home",
         "link": "https://thinkreasonlearn.com/",
     },
-    "icon_links_label": "Links",
-    "icon_links": [
-        {
-            "name": "GitHub",
-            "url": "https://github.com/vela-research/think-reason-learn",
-            "icon": "fa-brands fa-github",
-            "type": "fontawesome",
-        }
-    ],
-    "navbar_center": ["site-nav"],
-    "navbar_end": ["search-button", "theme-switcher"],
+    "navbar_center": [],
+    "navbar_end": ["search-button", "theme-switcher", "site-nav"],
     "navbar_persistent": [],
     "secondary_sidebar_items": ["page-toc"],
     "show_toc_level": 2,

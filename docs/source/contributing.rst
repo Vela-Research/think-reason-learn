@@ -55,6 +55,23 @@ Subclass ``TRLClassifier`` (or ``BinaryTRLClassifier``), store every constructor
 what ``think_reason_learn.llm`` exports, as the built-in models do. Test it offline with
 ``think_reason_learn.testing``: ``fake_llms`` for scripted models, and ``check_classifier`` for the shared contract.
 
+Releasing
+---------
+
+1. Set the new version in ``pyproject.toml`` (the docs read it from there) and give it a heading in
+   ``docs/source/changelog.rst``. Merge that to ``main``.
+2. Publish a GitHub release whose tag is ``v`` plus the version, such as ``v0.5.0``.
+
+Publishing the release runs two workflows. ``publish.yml`` sends the package to PyPI. ``docs.yml`` builds these docs
+from the tagged code and attaches them to the release as ``think-reason-learn-docs.tar.gz``. Within a day,
+thinkreasonlearn.com's repository opens a pull request that replaces its ``/docs`` with that file; merging it puts the
+new docs live, so the docs always match the version on PyPI. To attach docs to an older release, run ``docs.yml`` by
+hand with its tag.
+
+The look of the docs (the site's theme, navigation and home page) lives here too, in ``docs/source/_static``,
+``docs/source/_templates``, ``docs/source/conf.py`` and ``docs/source/index.rst``. Change it here, not in the website
+repo, or the next release overwrites the change.
+
 Code of conduct
 ---------------
 

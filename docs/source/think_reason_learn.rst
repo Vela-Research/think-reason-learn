@@ -1,5 +1,5 @@
-Think, Reason, Learn
-====================
+Think-Reason-Learn
+==================
 
 Subpackages
 -----------

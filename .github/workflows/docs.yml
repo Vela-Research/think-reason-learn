@@ -5,8 +5,8 @@ name: Release docs
 # website repo opens a pull request that replaces its /docs with it. Nothing here needs a token beyond the
 # workflow's own, which may only add files to this repo's releases.
 #
-# Run it by hand (Actions, Release docs, Run workflow) to attach docs to a release made before this workflow
-# existed, or to rebuild them.
+# Run it by hand (Actions, Release docs, Run workflow) to rebuild a release's docs. It builds what the tag holds,
+# so a tag from before the site's look moved into docs/source builds the old look.
 on:
   release:
     types: [published]

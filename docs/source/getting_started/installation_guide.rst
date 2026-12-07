@@ -1,7 +1,7 @@
 Installation guide
 ------------------
 
-Think-Reason-Learn needs Python 3.13 or later.
+Think-Reason-Learn needs Python 3.13 or later. Install it from PyPI:
 
 .. code-block:: bash
 

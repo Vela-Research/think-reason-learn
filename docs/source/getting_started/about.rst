@@ -1,7 +1,7 @@
 About
 -----
 
-Think, Reason, Learn keeps the structure of decision trees, rule forests and short policies, and uses a language model
+Think-Reason-Learn keeps the structure of decision trees, rule forests and short policies, and uses a language model
 at each step to write or answer the questions. Every prediction therefore comes with the questions or rules that
 produced it.
 

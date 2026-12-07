@@ -1,7 +1,7 @@
 Installation guide
 ------------------
 
-Think, Reason, Learn needs Python 3.13 or later.
+Think-Reason-Learn needs Python 3.13 or later.
 
 .. code-block:: bash
 
@@ -9,6 +9,9 @@ Think, Reason, Learn needs Python 3.13 or later.
    pip install 'think-reason-learn[anthropic]'  # + Claude
    pip install 'think-reason-learn[rl]'         # + PyTorch, for VerifiableRL
    pip install 'think-reason-learn[all]'
+
+To use it from a coding agent such as Claude Code, Codex or Cursor, install it this way in your project, then ask the
+agent to read the :doc:`quick start </getting_started/quick_start>` and build a model on your data.
 
 Drawing trees with ``GPTree.plot`` needs `Graphviz <https://graphviz.org/download/>`_
 (``brew install graphviz`` or ``apt-get install graphviz``).

@@ -30,6 +30,8 @@ Add a line to `docs/source/changelog.rst` for anything a user would notice.
 - One package per model (`gptree`, `rrf`, `policy_induction`, `reasoned_rule_mining`, `verifiable_rl`).
 - `tests/` mirrors the packages.
 - `examples/`: one notebook per model for users, run offline by the tests with fake models.
+- `docs/source/`: the Sphinx docs, written from the docstrings. thinkreasonlearn.com, docs included, is built and
+  deployed from a separate website repo, so the site's own pages are not here.
 - `lab/`: your own experiments (scripts, notebooks, data, real models). Git ignores it, so nothing there is shared
   or tested; move what others should see into `examples/`.
 

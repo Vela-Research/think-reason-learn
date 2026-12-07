@@ -91,7 +91,6 @@ ignore = ["D101", "UP038"]  # UP038: isinstance with X | Y is slower than a tupl
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["D"]
 "examples/*.ipynb" = ["T201"]  # notebooks print their results
-"site/**" = ["T201"]
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"

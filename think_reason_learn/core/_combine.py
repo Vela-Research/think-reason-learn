@@ -11,7 +11,7 @@ import asyncio
 import logging
 from dataclasses import dataclass
 from functools import partial
-from typing import Final, TypedDict
+from typing import Final, NotRequired, TypedDict
 
 import numpy as np
 import numpy.typing as npt
@@ -217,10 +217,10 @@ def _logistic(
 class _Solver(TypedDict):
     solver: str
     max_iter: int
-    penalty: str
+    penalty: NotRequired[str]
 
 
-_SOLVER: Final = _Solver(solver="saga", max_iter=5000, penalty=penalty())
+_SOLVER: Final = _Solver(solver="saga", max_iter=5000, **penalty())
 """Solver settings shared by the cross-validated search and the final model."""
 
 _REPEATS: Final = 3

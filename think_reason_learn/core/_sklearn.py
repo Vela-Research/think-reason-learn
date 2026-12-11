@@ -67,16 +67,21 @@ def require_fitted(estimator: object) -> None:
     check_is_fitted(estimator)
 
 
-def penalty() -> str:
-    """The ``penalty`` to pass: ``"elasticnet"`` before scikit-learn 1.8.
+def penalty() -> dict[str, str]:
+    """The ``penalty`` argument to pass, if any, for an elastic net.
 
-    Later versions deprecate ``penalty``; passing its default avoids a warning.
+    Before scikit-learn 1.8 it must be ``"elasticnet"``. 1.8 and 1.9 deprecate
+    it, and passing its default avoids a warning. 1.10 removed it: ``l1_ratio``
+    alone picks the penalty, so nothing is passed.
     """
     match = re.match(r"(\d+)\.(\d+)", sklearn.__version__)
     if match is None or (int(match.group(1)), int(match.group(2))) < (1, 8):
-        return "elasticnet"
-    default: str = inspect.signature(LogisticRegression).parameters["penalty"].default
-    return default
+        return {"penalty": "elasticnet"}
+    parameter = inspect.signature(LogisticRegression).parameters.get("penalty")
+    if parameter is None:
+        return {}
+    default: str = parameter.default
+    return {"penalty": default}
 
 
 def stratified_folds(

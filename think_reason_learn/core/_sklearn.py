@@ -11,7 +11,7 @@ from __future__ import annotations
 import inspect
 import re
 from collections.abc import Callable
-from typing import Final
+from typing import Final, NotRequired, TypedDict
 
 import numpy as np
 import numpy.typing as npt
@@ -37,9 +37,15 @@ from sklearn.utils.validation import (
 type Floats = npt.NDArray[np.float64]
 type Bools = npt.NDArray[np.bool_]
 
-_NEW_CV_ATTRIBUTES: Final = (
-    "use_legacy_attributes" in inspect.signature(LogisticRegressionCV).parameters
+_ALPHA: Final = "alpha" in inspect.signature(LogisticRegression).parameters
+"""scikit-learn 1.10 regularises with ``alpha``, which is ``1 / C``, and
+deprecates ``C``. The fits are identical; the library keeps speaking of ``C``."""
+
+_LEGACY: Final = inspect.signature(LogisticRegressionCV).parameters.get(
+    "use_legacy_attributes"
 )
+_NEW_CV_ATTRIBUTES: Final = _LEGACY is not None and _LEGACY.default == "warn"
+"""1.8 and 1.9 warn unless asked for the new attributes; 1.10 has only those."""
 
 
 def clone_estimator[E](estimator: E) -> E:
@@ -84,6 +90,32 @@ def penalty() -> dict[str, str]:
     return {"penalty": default}
 
 
+class Strength(TypedDict):
+    """How strongly a logistic regression is regularised: ``C`` or ``alpha``."""
+
+    C: NotRequired[float]
+    alpha: NotRequired[float]
+
+
+class Strengths(TypedDict):
+    """A search's grid of strengths: ``Cs`` or ``alphas``."""
+
+    Cs: NotRequired[int | list[float]]
+    alphas: NotRequired[int | list[float]]
+
+
+def strength(c: float) -> Strength:
+    """The argument that sets a logistic regression's inverse strength ``C``."""
+    return Strength(alpha=1 / c) if _ALPHA else Strength(C=c)
+
+
+def strengths(cs: int | list[float]) -> Strengths:
+    """The argument that sets a search's grid: that many values, or these ``C``."""
+    if not _ALPHA:
+        return Strengths(Cs=cs)
+    return Strengths(alphas=cs if isinstance(cs, int) else [1 / c for c in cs])
+
+
 def stratified_folds(
     splitter: StratifiedKFold, features: npt.NDArray[np.generic], y: Bools
 ) -> list[tuple[npt.NDArray[np.intp], npt.NDArray[np.intp]]]:
@@ -126,9 +158,17 @@ def chosen(
     search: LogisticRegressionCV, features: Floats, y: Bools
 ) -> tuple[float, float]:
     """The ``C`` and ``l1_ratio`` a cross-validated search chooses, once fitted."""
-    if _NEW_CV_ATTRIBUTES:  # scikit-learn 1.9 warns that its attributes change
+    if _NEW_CV_ATTRIBUTES:  # 1.8 and 1.9 warn that its attributes change
         search.set_params(use_legacy_attributes=False)  # pyright: ignore[reportUnknownMemberType]  # partial annotation
     search.fit(features, y)  # pyright: ignore[reportUnknownMemberType]  # partial annotation
+    if _ALPHA:
+        alpha = np.asarray(search.alpha_, dtype=float).ravel()[0]  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # 1.10's; the locked 1.7 has only C_
+        return float(1 / alpha), _l1_ratio(search)
     c = np.asarray(search.C_, dtype=float).ravel()[0]  # pyright: ignore[reportUnknownMemberType]  # partial annotation
+    return float(c), _l1_ratio(search)
+
+
+def _l1_ratio(search: LogisticRegressionCV) -> float:
+    """The ``l1_ratio`` a fitted search chose."""
     l1_ratio = np.asarray(search.l1_ratio_, dtype=float).ravel()[0]  # pyright: ignore[reportUnknownMemberType]  # partial annotation
-    return float(c), float(l1_ratio)
+    return float(l1_ratio)

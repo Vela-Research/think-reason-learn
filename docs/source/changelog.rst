@@ -10,6 +10,9 @@ Works with scikit-learn 1.10.
   logistic regression that weighs features now leaves ``penalty`` out when scikit-learn has no such argument. Fits
   on 1.7 to 1.9 are unchanged.
 - CI also runs the tests with the newest scikit-learn the package allows, as well as the locked 1.7.2.
+- No deprecation warnings on scikit-learn 1.10. It renames the regularisation strength ``C`` to ``alpha``
+  (``1 / C``) and drops ``use_legacy_attributes``, both removed in later versions. The logistic regression that weighs
+  features now passes ``alpha`` where scikit-learn has it. Fits are identical on 1.7 to 1.10.
 
 0.4.0
 -----

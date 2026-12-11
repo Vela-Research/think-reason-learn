@@ -1,6 +1,16 @@
 Changelog
 =========
 
+0.4.1
+-----
+Works with scikit-learn 1.10.
+
+- ``import think_reason_learn`` failed with ``KeyError: 'penalty'`` on scikit-learn 1.10, which a fresh install
+  gets. 1.10 removed ``LogisticRegression``'s ``penalty`` argument, and ``l1_ratio`` now picks the penalty alone. The
+  logistic regression that weighs features now leaves ``penalty`` out when scikit-learn has no such argument. Fits
+  on 1.7 to 1.9 are unchanged.
+- CI also runs the tests with the newest scikit-learn the package allows, as well as the locked 1.7.2.
+
 0.4.0
 -----
 Reasoned Rule Mining asks rule questions, and fixes for decision models, the cost cap, cancelling a run and Claude

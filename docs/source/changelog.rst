@@ -6,6 +6,10 @@ Unreleased
 - ``import think_reason_learn`` failed on Windows with ``AttributeError: module 'os' has no attribute
   'register_at_fork'``. The hook that gives a forked child its own event loop is now registered only where Python has
   that function. Nothing changes on Linux or macOS.
+- A misspelt choice setting is refused before any call. ``RRF(combiner=)``, ``PolicyInduction(predictor=)``,
+  ``GPTree(criterion=)``, ``ReasonedRuleMining(harsh_level=)`` and ``LLM(kind=)`` took any value, and an unknown one
+  ran another method without a word: ``combiner="Vote"`` ran the elastic net. ``fit`` and ``estimate_cost`` now raise
+  a ``ValueError`` that names the setting and its allowed values, and ``LLM`` raises when it is written.
 
 0.4.1
 -----

@@ -1,6 +1,12 @@
 Changelog
 =========
 
+Unreleased
+----------
+- ``import think_reason_learn`` failed on Windows with ``AttributeError: module 'os' has no attribute
+  'register_at_fork'``. The hook that gives a forked child its own event loop is now registered only where Python has
+  that function. Nothing changes on Linux or macOS.
+
 0.4.1
 -----
 Works with scikit-learn 1.10.

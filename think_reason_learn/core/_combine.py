@@ -26,6 +26,8 @@ from think_reason_learn.core._sklearn import (
     out_of_fold_proba,
     penalty,
     positive_proba,
+    strength,
+    strengths,
     weights,
 )
 
@@ -190,7 +192,7 @@ def _chosen(
         n_splits=folds, n_repeats=_REPEATS, random_state=random_state
     )
     search = LogisticRegressionCV(
-        Cs=cs if isinstance(cs, int) else list(cs),  # pyright: ignore[reportArgumentType]  # a list of Cs works; pyright reads int from the default
+        **strengths(cs if isinstance(cs, int) else list(cs)),  # pyright: ignore[reportCallIssue]  # alphas is 1.10's; the locked 1.7 has only Cs
         l1_ratios=list(l1_ratios),
         cv=splits,
         scoring="neg_log_loss",
@@ -206,7 +208,7 @@ def _logistic(
     c: float, l1_ratio: float, class_weight: str | None, random_state: int | None
 ) -> LogisticRegression:
     return LogisticRegression(
-        C=c,
+        **strength(c),  # pyright: ignore[reportCallIssue]  # alpha is 1.10's; the locked 1.7 has only C
         l1_ratio=l1_ratio,
         class_weight=class_weight,
         random_state=random_state,

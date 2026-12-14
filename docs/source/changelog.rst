@@ -1,6 +1,14 @@
 Changelog
 =========
 
+Unreleased
+----------
+- ``max_cost_usd`` no longer refuses a pass of answers that fits under it while other calls are in flight. Before
+  sending a pass, the run compared its estimate with the cap less what was spent and what calls in flight held, so a
+  writing call holding its worst case could stop a GPTree fit, with "Nothing was sent", well under the cap. The pass
+  is now checked against what is spent, as each call has been since 0.4.0, and its calls still wait for those in
+  flight.
+
 0.4.2
 -----
 Works on Windows, and fixes for gateway errors and misspelt settings.

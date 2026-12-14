@@ -2,13 +2,26 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
+import time
+from collections.abc import Mapping
 from functools import partial
 from pathlib import Path
 
 import pytest
 
-from think_reason_learn.llm import Question, config_context
+from think_reason_learn import testing
+from think_reason_learn.exceptions import BudgetExceededError
+from think_reason_learn.llm import (
+    LLM,
+    Answers,
+    Endpoint,
+    Price,
+    Question,
+    config_context,
+)
+from think_reason_learn.llm._adapters import Reply
 from think_reason_learn.reasoned_rule_mining import ReasonedRuleMining
 from think_reason_learn.testing import (
     FakeLLM,
@@ -304,6 +317,41 @@ def test_rule_questions_that_cannot_be_written_do_not_stop_the_fit(
         model = rule_mining().fit(FOUNDERS, LABELS)
         assert list(model.predict(["an engineer", "a poet"])) == ["YES", "NO"]
     assert model.rule_questions_ == () and "No rule questions" in caplog.text
+
+
+def test_a_pass_the_cap_refuses_leaves_nothing_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    policy = "\n".join(f"Rule {i}: engineers with an exit succeed." for i in range(100))
+    reply = testing._FakeAdapter.answer
+
+    async def over_a_network(
+        adapter: testing._FakeAdapter,
+        endpoint: Endpoint,
+        sample: str,
+        questions: Mapping[str, Question],
+        dropped: frozenset[str],
+    ) -> Reply[Answers]:
+        await asyncio.sleep(0.01)
+        return await reply(adapter, endpoint, sample, questions, dropped)
+
+    with fake_llms(
+        writer=FakeLLM(generate=lambda r: policy if r.schema is None else write(r)),
+        judge=FakeLLM(answer=judge, kind="decision"),
+    ):
+        model = rule_mining(answerer=LLM("fake:judge", price=Price(1.0)))
+        model.fit(FOUNDERS, LABELS)
+        monkeypatch.setattr(testing._FakeAdapter, "answer", over_a_network)
+        # Asking 100 founders under the long policy is estimated over the cap,
+        # and the three rule questions well under it.
+        with (
+            config_context(max_cost_usd=0.05),
+            pytest.raises(BudgetExceededError, match="Nothing was sent"),
+        ):
+            model.predict([f"new founder {i}: engineer" for i in range(100)])
+        calls = model.usage_.calls
+        time.sleep(0.3)  # what predict left running would call now
+    assert model.usage_.calls == calls
 
 
 def test_the_plan_covers_the_rule_questions(fakes: tuple[FakeLLM, FakeLLM]) -> None:

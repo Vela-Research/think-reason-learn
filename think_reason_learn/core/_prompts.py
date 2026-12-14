@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Sequence
+from collections.abc import Awaitable, Coroutine, Sequence
 from typing import Final
 
 import numpy as np
@@ -55,6 +55,20 @@ async def most_written[T](calls: Sequence[Awaitable[T]], what: str) -> list[T]:
             f"{len(failed)} of {len(replies)} {what} wrote nothing: {failed[0]}"
         )
     return written
+
+
+async def together[T](*calls: Coroutine[object, object, T]) -> list[T]:
+    """The results of ``calls`` run at once, in order.
+
+    The first error cancels the calls still running, then is raised. With
+    ``asyncio.gather`` they would run on, calling models after the run stopped.
+    """
+    try:
+        async with asyncio.TaskGroup() as group:
+            tasks = [group.create_task(call) for call in calls]
+    except BaseExceptionGroup as errors:
+        raise errors.exceptions[0] from None  # tasks do not nest groups
+    return [task.result() for task in tasks]
 
 
 def examples_block(

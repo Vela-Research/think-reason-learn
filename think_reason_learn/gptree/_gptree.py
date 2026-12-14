@@ -13,7 +13,6 @@ paper's tree is ``max_depth=18, min_samples_leaf=0.005, max_choices=2, beta=0.5`
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import math
@@ -45,7 +44,7 @@ from think_reason_learn.core._data import (
     example_batches,
     take,
 )
-from think_reason_learn.core._prompts import examples_block
+from think_reason_learn.core._prompts import examples_block, together
 from think_reason_learn.exceptions import NoOutputError
 from think_reason_learn.llm import (
     GENERATE_OUTPUT_TOKENS,
@@ -210,7 +209,7 @@ class GPTree(TRLClassifier):
             self._models("answerer", "answer"),
         )
         grower = _Grower.start(self, texts, y, session, roles)
-        self.instructions_, self.insights_ = await asyncio.gather(
+        self.instructions_, self.insights_ = await together(
             self._instructions(session, grower.writer),
             grower.insights() if self.insights else _nothing(),
         )
@@ -332,7 +331,7 @@ class GPTree(TRLClassifier):
         while frontier := {
             k: v for k, v in frontier.items() if not self.tree_.nodes[k].is_leaf
         }:
-            moves = await asyncio.gather(
+            moves = await together(
                 *(
                     self._descend(node_id, idx, texts, answerer, session)
                     for node_id, idx in frontier.items()
@@ -432,7 +431,7 @@ class _Grower:
 
     async def insights(self) -> str:
         """A short summary of each class, as the paper's insight step."""
-        summaries = await asyncio.gather(
+        summaries = await together(
             *(self._insight(c) for c in range(len(self.model.classes_)))
         )
         return "\n\n".join(
@@ -451,7 +450,7 @@ class _Grower:
         frontier = [(root, np.arange(len(self.texts)))]
         budget = self.model.max_leaf_nodes
         while frontier and (budget is None or self.tree.n_leaves < budget):
-            proposals = await asyncio.gather(
+            proposals = await together(
                 *(self._propose(node, idx) for node, idx in frontier)
             )
             chosen = sorted(
@@ -492,7 +491,7 @@ class _Grower:
         if not batches:
             return ""
         label = self.model.classes_[c]
-        summaries = await asyncio.gather(
+        summaries = await together(
             *(
                 self.session.generate(
                     self.writer,

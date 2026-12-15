@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 from think_reason_learn.core._combine import best_threshold, fit_logistic
 
@@ -74,6 +75,31 @@ class TestCombine:
         # Out of fold they score like any row without the trait, so the cut
         # stays between the two groups, above them.
         assert own[marked].max() < fitted.threshold <= own[trait].min()
+
+    @pytest.mark.parametrize("cv", [4, 1])  # out of fold, and too few for folds
+    def test_the_fit_tunes_its_threshold_for_its_own_beta(self, cv: int) -> None:
+        # Every row at 2 is positive, half of those at 1 and none of those at 0.
+        level = np.repeat([0.0, 1.0, 2.0], [24, 16, 8])
+        y = (level == 2) | ((level == 1) & (np.arange(48) % 2 == 0))
+
+        def called_positive(beta: float) -> list[float]:
+            features = level[:, None]
+            fitted = fit_logistic(
+                features,
+                y,
+                l1_ratios=(1.0,),
+                cs=(1.0,),
+                cv=cv,
+                beta=beta,
+                class_weight=None,
+                random_state=0,
+            )
+            found = fitted.scores(features) >= fitted.threshold
+            return sorted(set(level[found].tolist()))
+
+        # F0.5 is best at 2 alone; F1 and F2 are best with the rows at 1 as well.
+        assert called_positive(0.5) == [2.0]
+        assert called_positive(2.0) == [1.0, 2.0]
 
 
 # A local model's answers to five rules for 24 loan applicants (7 defaulted): the

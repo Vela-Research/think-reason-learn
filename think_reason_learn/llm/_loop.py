@@ -155,4 +155,7 @@ def _forget_loop() -> None:
         reset()
 
 
-os.register_at_fork(after_in_child=_forget_loop)
+# Python has os.register_at_fork only where a process can fork, so not on Windows.
+_register_at_fork = getattr(os, "register_at_fork", None)
+if _register_at_fork is not None:
+    _register_at_fork(after_in_child=_forget_loop)

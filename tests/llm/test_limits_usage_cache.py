@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 import math
 import multiprocessing
+import os
 import time
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -377,12 +380,45 @@ class TestLoop:
         with pytest.raises(RuntimeError, match="async API"):
             run_sync(nested())
 
+    def test_the_loop_module_loads_where_a_process_cannot_fork(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Windows has no os.register_at_fork: run the module again without it.
+        monkeypatch.delattr(os, "register_at_fork", raising=False)
+        assert callable(_a_second_loop_module().io_loop)
+
+    def test_the_loop_module_registers_its_fork_hook_where_it_can(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        given: list[dict[str, object]] = []
+
+        def record(**hooks: object) -> None:
+            given.append(hooks)
+
+        monkeypatch.setattr(os, "register_at_fork", record, raising=False)
+        module = _a_second_loop_module()
+        assert given == [{"after_in_child": module._forget_loop}]
+
+    @pytest.mark.skipif(not hasattr(os, "fork"), reason="this platform cannot fork")
     @pytest.mark.filterwarnings("ignore::DeprecationWarning")  # fork with threads
     def test_a_forked_child_calls_models_on_its_own_loop(self) -> None:
         with fake_llms(judge=FakeLLM(answer=lambda sample, q: "YES")):
             assert _ask_once() == "YES"  # the parent's loop, limiter and cache
             with multiprocessing.get_context("fork").Pool(1) as pool:
                 assert pool.apply(_ask_once) == "YES"
+
+
+def _a_second_loop_module() -> ModuleType:
+    """Run ``llm/_loop.py`` again under another name. The real module is untouched."""
+    found = importlib.util.find_spec("think_reason_learn.llm._loop")
+    assert found is not None and found.origin is not None
+    spec = importlib.util.spec_from_file_location(
+        "think_reason_learn.llm._loop_again", found.origin
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def _ask_once() -> str | None:

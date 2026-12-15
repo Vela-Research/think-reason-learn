@@ -3,6 +3,11 @@ Changelog
 
 Unreleased
 ----------
+- An error sent with HTTP 200 is now a failed call. Some gateways report a provider's failure as status 200 with
+  ``{"error": {...}}`` and no answer. Chat models (OpenAI-compatible) and System One decision models read that as an
+  empty reply: the call was not retried, its answers counted as NO, and a model that failed every call this way never
+  raised ``ProviderDownError``. Such a reply now fails as a reply with the error's own status would: a 429 or a server
+  error is retried, and a 401 or 403 stops the run as a rejected key. A reply with usable output is kept as before.
 - ``import think_reason_learn`` failed on Windows with ``AttributeError: module 'os' has no attribute
   'register_at_fork'``. The hook that gives a forked child its own event loop is now registered only where Python has
   that function. Nothing changes on Linux or macOS.

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from typing import Final
+import subprocess
+from collections.abc import Iterable, Iterator
+from typing import Any, Final
 
 import pandas as pd
 import pytest
@@ -703,6 +704,115 @@ class TestReviewedSandbox:
             FeatureEvaluator(
                 rules=[Rule("a", "", "lambda r: 1"), Rule("a", "", "lambda r: 0")]
             )
+
+
+class TestRuleTimeout:
+    """``rule_timeout`` stops a rule that never ends and changes nothing else."""
+
+    def test_a_rule_that_never_ends_is_stopped(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        rules = [
+            Rule("before", "", "lambda r: r['v'] > 1"),
+            Rule("endless", "", "lambda r: sum(range(10**12)) > 0"),
+            Rule("in_a_helper", "", "lambda r: total(range(10**12)) > 0"),
+            Rule("after", "", "lambda r: r['v'] < 1"),
+        ]
+        records: list[dict[str, object]] = [{"v": 0}, {"v": 1}, {"v": 2}]
+        total = HelperFunction("total", sum, "total(numbers) -> int", "Adds them.")
+        evaluator = FeatureEvaluator(rules, [total], rule_timeout=0.2)
+        with caplog.at_level("WARNING"):
+            frame = evaluator.evaluate_df(records)
+        assert frame.to_dict("list") == {
+            "before": [0, 0, 1],
+            "endless": [0, 0, 0],
+            "in_a_helper": [0, 0, 0],
+            "after": [1, 0, 0],
+        }
+        why = "ran longer than 0.2 s on one record"
+        assert evaluator.stopped_rules == {"endless": why, "in_a_helper": why}
+        assert "endless" in caplog.text
+        assert evaluator.rule_failures == {}
+
+    def test_other_rules_answer_the_same(self) -> None:
+        ranks = {"5": 5.0, "200+": 250.0}
+
+        def parse(text: str) -> float:  # local, as in a notebook: no module has it
+            return ranks.get(text, 999.0)
+
+        def most(numbers: Iterable[int]) -> int:
+            return max(numbers)
+
+        rules = [
+            *HAND_WRITTEN_RULES,
+            Rule("raises", "", "lambda founder: founder['ipos'][0]['year'] > 2000"),
+            Rule("broken", "", "lambda founder: not valid python"),
+            Rule("truthy", "", "lambda founder: founder.get('jobs')"),
+            Rule("generator", "", "lambda founder: most(j for j in [1, 2]) == 2"),
+        ]
+        helpers = [
+            HelperFunction("parse_qs", parse, "", ""),
+            HelperFunction("most", most, "", ""),
+        ]
+        free = FeatureEvaluator(rules, helpers)
+        limited = FeatureEvaluator(rules, helpers, rule_timeout=30)
+        expected = free.evaluate_df(SAMPLE_FOUNDERS)
+        assert expected.to_numpy().any()
+        pd.testing.assert_frame_equal(limited.evaluate_df(SAMPLE_FOUNDERS), expected)
+        assert limited.rule_failures == free.rule_failures != {}
+        assert limited.compilation_errors == free.compilation_errors != {}
+        assert limited.stopped_rules == {}
+        one = SAMPLE_FOUNDERS[0]
+        assert limited.evaluate(one) == free.evaluate(one)
+
+    def test_a_process_that_ends_once_is_not_blamed_on_the_rule(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A computer that stalls can make any rule run over."""
+        run: Any = subprocess.run
+        calls: list[object] = []
+
+        def stalls_once(
+            args: list[str], **options: Any
+        ) -> subprocess.CompletedProcess[bytes]:
+            calls.append(args)
+            if len(calls) == 1:
+                return subprocess.CompletedProcess(args, 1, stdout=b".", stderr=b"")
+            return run(args, **options)
+
+        monkeypatch.setattr(subprocess, "run", stalls_once)
+        evaluator = FeatureEvaluator(
+            [Rule("fine", "", "lambda r: True")], rule_timeout=30
+        )
+        assert evaluator.evaluate({}) == {"fine": 1}
+        assert evaluator.stopped_rules == {}
+        assert len(calls) == 2
+
+    def test_an_error_that_is_not_the_rules_is_raised(self) -> None:
+        def read(path: str) -> str:
+            raise OSError(f"no file {path}")
+
+        rule = Rule("reads", "", "lambda r: read('a.txt')")
+        helper = HelperFunction("read", read, "", "")
+        with pytest.raises(OSError, match="no file"):
+            FeatureEvaluator([rule], [helper]).evaluate({})
+        with pytest.raises(RuntimeError, match="no file a.txt"):
+            FeatureEvaluator([rule], [helper], rule_timeout=30).evaluate({})
+
+    def test_no_process_starts_without_need(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delattr(subprocess, "run")
+        fine = Rule("fine", "", "lambda r: True")
+        assert FeatureEvaluator([fine]).evaluate({}) == {"fine": 1}
+        assert FeatureEvaluator([fine], rule_timeout=1).evaluate_df([]).empty
+        broken = FeatureEvaluator([Rule("no", "", "not a lambda")], rule_timeout=1)
+        assert broken.evaluate({}) == {"no": 0}
+
+    @pytest.mark.parametrize("seconds", [0, -1, float("nan")])
+    def test_the_limit_must_be_positive(self, seconds: float) -> None:
+        with pytest.raises(ValueError, match="rule_timeout must be positive"):
+            FeatureEvaluator([], rule_timeout=seconds)
 
 
 def test_the_positive_label_is_chosen(writer: FakeLLM) -> None:

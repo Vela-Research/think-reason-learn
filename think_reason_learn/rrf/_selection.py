@@ -10,14 +10,22 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from functools import partial
+from typing import Final
 
 import numpy as np
 import numpy.typing as npt
+from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import StratifiedKFold
 
 from think_reason_learn.core._combine import Bools, Floats, fbeta, n_folds
-from think_reason_learn.core._sklearn import stratified_folds
+from think_reason_learn.core._sklearn import fit, stratified_folds, strength, weights
 from think_reason_learn.llm import YES_AT
+
+_SCREENING_C: Final = 0.01
+"""Inverse strength of the screening model: hundreds of samples, many questions."""
+
+_EPSILON: Final = 0.005
+"""Probabilities are kept this far from 0 and 1 before taking log-odds."""
 
 
 def question_stats(
@@ -30,6 +38,26 @@ def question_stats(
     precision = np.divide(tp, tp + fp, out=np.zeros_like(tp), where=tp + fp > 0)
     recall = np.divide(tp, tp + fn, out=np.zeros_like(tp), where=tp + fn > 0)
     return precision, recall, fbeta(tp, fp, fn, beta)
+
+
+def joint_weights(probabilities: Floats, y: Bools) -> Floats:
+    """How much each question adds when one model weighs them all together.
+
+    The size of its weight in a strongly regularised logistic regression on the
+    standardised log-odds of every question's answers, whichever way it points.
+    Missing answers are NO. ``y`` needs both classes.
+    """
+    p = np.clip(np.nan_to_num(probabilities, nan=0.0), _EPSILON, 1 - _EPSILON)
+    logits = np.log(p / (1 - p))
+    spread = logits.std(axis=0)
+    centred = logits - logits.mean(axis=0)
+    varies = spread > 1e-9  # one answer for every sample leaves rounding error
+    features = np.divide(centred, spread, out=np.zeros_like(logits), where=varies)
+    model = LogisticRegression(
+        **strength(_SCREENING_C),  # pyright: ignore[reportCallIssue]  # alpha is 1.10's; the locked 1.7 has only C
+        max_iter=1000,
+    )
+    return np.abs(weights(fit(model, features, y))[0])
 
 
 def rank(

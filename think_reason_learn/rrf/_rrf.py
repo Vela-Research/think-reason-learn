@@ -53,7 +53,7 @@ from think_reason_learn.llm import (
 )
 
 from ._prompts import INSTRUCTIONS_PURPOSE, QUESTION_INSTRUCTIONS, question_prompt
-from ._selection import as_yes, question_stats, rank, tune_vote
+from ._selection import as_yes, joint_weights, question_stats, rank, tune_vote
 
 type Combiner = Literal["vote", "elasticnet"]
 
@@ -101,6 +101,10 @@ class RRF(BinaryTRLClassifier):
             share of samples (float) first, and answer only the best
             ``screened_questions`` for the rest. ``None`` answers all.
         screened_questions: Questions kept after screening.
+        screen_together: For the elastic net, the questions kept are those with
+            the largest weights in one logistic regression on every question,
+            which ignores ``beta``. ``False`` ranks each question alone by
+            F-beta, as the vote always does.
         pos_label: The positive class.
         random_state: Seed for examples, splits and folds.
         verbose: Show progress when above 0.
@@ -129,6 +133,7 @@ class RRF(BinaryTRLClassifier):
         cv: int = 3,
         screening_size: int | float | None = None,
         screened_questions: int = 20,
+        screen_together: bool = True,
         pos_label: str | int | None = None,
         random_state: int | None = 42,
         verbose: int = 0,
@@ -151,6 +156,7 @@ class RRF(BinaryTRLClassifier):
         self.cv = cv
         self.screening_size = screening_size
         self.screened_questions = screened_questions
+        self.screen_together = screen_together
         self.pos_label = pos_label
         self.random_state = random_state
         self.verbose = verbose
@@ -343,7 +349,12 @@ class RRF(BinaryTRLClassifier):
             return questions, await self._answer(rows, questions, session)
         screen = rng.permutation(len(rows))[: count(self.screening_size, len(rows))]
         screened = await self._answer(take(rows, screen), questions, session)
-        _, _, scores = question_stats(as_yes(screened), positive[screen], self.beta)
+        labels = positive[screen]
+        together = self.screen_together and self.combiner != "vote"
+        if together and labels.any() and not labels.all():
+            scores = joint_weights(screened, labels)
+        else:
+            _, _, scores = question_stats(as_yes(screened), labels, self.beta)
         best = np.argsort(-scores, kind="stable")[: self.screened_questions]
         kept = take(questions, best)
         rest = np.setdiff1d(np.arange(len(rows)), screen).astype(np.intp)

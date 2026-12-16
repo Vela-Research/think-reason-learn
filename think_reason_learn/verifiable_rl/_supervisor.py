@@ -7,15 +7,15 @@ Its pick gets a small added probability, as in 0.2; STOP is never changed.
 
 from __future__ import annotations
 
-import asyncio
 import logging
-from collections.abc import Coroutine, Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from typing import Final
 
 import numpy as np
 import numpy.typing as npt
 from pydantic import BaseModel
 
+from think_reason_learn.core._prompts import together
 from think_reason_learn.exceptions import NoOutputError
 from think_reason_learn.llm import Endpoint, LLMSession, run_sync
 
@@ -98,7 +98,7 @@ class Supervisor:
             if row[n_slots] < row[:n_slots].sum()
             and is_uncertain(row, n_slots, self.delta)
         ]
-        picks = run_sync(_gather(self._pick(masks[k], samples[k]) for k in unsure))
+        picks = run_sync(together(*(self._pick(masks[k], samples[k]) for k in unsure)))
         for k, pick in zip(unsure, picks, strict=True):
             if pick is not None:
                 probs[k] = boost(probs[k], n_slots, pick, self.bias)
@@ -132,10 +132,6 @@ class Supervisor:
             logger.warning(f"The supervisor gave no advice: {error}")
             return None
         return names.index(reply.slot) if reply.slot in available else None
-
-
-async def _gather[T](calls: Iterable[Coroutine[object, object, T]]) -> list[T]:
-    return list(await asyncio.gather(*calls))
 
 
 class _Pick(BaseModel):

@@ -20,7 +20,6 @@ harsh second look at samples rated highly is off unless ``use_harsh=True``.
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from collections.abc import Mapping, Sequence
 from typing import Final
@@ -38,7 +37,7 @@ from think_reason_learn.core._classifier import (
 )
 from think_reason_learn.core._combine import LinearCombiner, fit_combiner, held_out_rows
 from think_reason_learn.core._data import Classes, balanced_subset, take
-from think_reason_learn.core._prompts import most_written
+from think_reason_learn.core._prompts import most_written, together
 from think_reason_learn.exceptions import NoOutputError
 from think_reason_learn.llm import (
     GENERATE_OUTPUT_TOKENS,
@@ -171,9 +170,14 @@ class ReasonedRuleMining(BinaryTRLClassifier):
                 "use_harsh=True to run it."
             )
         self.mined_rules_ = await self._mine(texts, y, mined, writer, session)
-        self.policy_, self.rule_questions_ = await asyncio.gather(
-            self._compile(writer, session), self._merge(writer, session)
-        )
+
+        async def compile_policy() -> None:
+            self.policy_ = await self._compile(writer, session)
+
+        async def merge_rules() -> None:
+            self.rule_questions_ = await self._merge(writer, session)
+
+        await together(compile_policy(), merge_rules())
         calibrate = self._calibration_samples(positive, mined)
         features = await self._features(
             take(texts, calibrate), session, harsh=self.use_harsh
@@ -365,7 +369,7 @@ class ReasonedRuleMining(BinaryTRLClassifier):
         """
         task = self._task()
         answerer = self._models("answerer", "answer")
-        first, answers = await asyncio.gather(
+        first, answers = await together(
             self._judge(answerer, vote_question(task, self.policy_), texts, session),
             self._rule_answers(answerer, texts, session),
         )
@@ -412,7 +416,7 @@ class ReasonedRuleMining(BinaryTRLClassifier):
         draw counts as NO.
         """
         draws = self._draws(models)
-        runs = await asyncio.gather(
+        runs = await together(
             *(
                 yes_probabilities(
                     session,

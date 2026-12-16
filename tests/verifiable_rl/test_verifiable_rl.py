@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 import pickle
+import time
 from functools import partial
 from pathlib import Path
 
@@ -11,11 +13,14 @@ import numpy as np
 import pytest
 import torch
 import torch.nn as nn
+from pydantic import BaseModel
 from sklearn.exceptions import NotFittedError
 
+from think_reason_learn import testing
 from think_reason_learn.core._sklearn import check_constructor, clone_estimator
 from think_reason_learn.exceptions import DataError, ProviderAuthError
-from think_reason_learn.llm import LLMSession, Usage, resolve_models
+from think_reason_learn.llm import Endpoint, LLMSession, Usage, resolve_models
+from think_reason_learn.llm._adapters import Reply
 from think_reason_learn.testing import FakeLLM, GenerateRequest, fake_llms
 from think_reason_learn.verifiable_rl import VerifiableRL
 from think_reason_learn.verifiable_rl._episodes import Sample, Search, rollouts, targets
@@ -118,6 +123,37 @@ def test_supervisor_is_not_asked_when_stop_wins_anyway() -> None:
         nudged = supervisor.nudge(probs, allowed, masks, [0, 0])
     assert advisor.n_calls == 1  # only the second row
     assert np.array_equal(nudged[0], probs[0]) and nudged[1, 1] > nudged[1, 0]
+
+
+def test_a_supervisor_error_leaves_nothing_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    advisor = FakeLLM(generate=lambda r: {"slot": "noise"}, failures=["auth"])
+    reply = testing._FakeAdapter.generate
+
+    async def over_a_network(
+        adapter: testing._FakeAdapter,
+        endpoint: Endpoint,
+        request: GenerateRequest,
+        dropped: frozenset[str],
+    ) -> Reply[str | BaseModel | None]:
+        if not advisor.failures:  # the first call fails at once, the rest take a while
+            await asyncio.sleep(0.05)
+        return await reply(adapter, endpoint, request, dropped)
+
+    monkeypatch.setattr(testing._FakeAdapter, "generate", over_a_network)
+    with fake_llms(advisor=advisor):
+        models = resolve_models("fake:advisor", param="supervisor", task="generate")
+        texts = {name: [f"text {i}" for i in range(8)] for name in SLOTS}
+        supervisor = Supervisor(models, LLMSession(), list(SLOTS), texts, 1.0, 0.5)
+        masks = np.zeros((8, 3), dtype=bool)
+        masks[:, 0] = True  # each sample's own text is shown, so no two prompts match
+        probs, allowed = np.full((8, 4), 0.25), np.ones((8, 4), dtype=bool)
+        with pytest.raises(ProviderAuthError):
+            supervisor.nudge(probs, allowed, masks, range(8))
+        calls = advisor.n_calls
+        time.sleep(0.3)  # what nudge left running would call now
+    assert advisor.n_calls == calls == 1
 
 
 def test_deterministic_without_touching_global_torch_state() -> None:

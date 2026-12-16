@@ -8,11 +8,12 @@ Unreleased
   writing call holding its worst case could stop a GPTree fit, with "Nothing was sent", well under the cap. The pass
   is now checked against what is spent, as each call has been since 0.4.0, and its calls still wait for those in
   flight.
-- An error in one part of a GPTree or Reasoned Rule Mining run now cancels the parts still running, as it already did
-  among writing calls. ``fit`` or ``predict`` raised at once, but the other parts ran on and called models after it
-  had returned: a Reasoned Rule Mining ``predict`` on 200 samples, refused by the cost cap, sent its 200
-  rule-question calls after it raised. Those already sent are counted at their estimated cost
-  (``cost_source="estimate"``).
+- An error in one part of a GPTree, Reasoned Rule Mining or supervised VerifiableRL run now cancels the parts still
+  running, as it already did among writing calls. ``fit`` or ``predict`` raised at once, but the other parts ran on
+  and called models after it had returned: a Reasoned Rule Mining ``predict`` on 200 samples, refused by the cost
+  cap, sent its 200 rule-question calls after it raised. Those already sent are counted at their estimated cost
+  (``cost_source="estimate"``). The cap's message now says "Nothing of this pass was sent", since another part may
+  have sent some.
 
 0.4.2
 -----

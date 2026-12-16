@@ -346,7 +346,7 @@ def test_a_pass_the_cap_refuses_leaves_nothing_running(
         # and the three rule questions well under it.
         with (
             config_context(max_cost_usd=0.05),
-            pytest.raises(BudgetExceededError, match="Nothing was sent"),
+            pytest.raises(BudgetExceededError, match="Nothing of this pass was sent"),
         ):
             model.predict([f"new founder {i}: engineer" for i in range(100)])
         calls = model.usage_.calls

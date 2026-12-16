@@ -282,7 +282,7 @@ def test_budget_refuses_work_estimated_over_the_cap() -> None:
         models = resolve_models(
             LLM("fake:judge", price=Price(input=10.0)), param="a", task="answer"
         )
-        with pytest.raises(BudgetExceededError, match="Nothing was sent"):
+        with pytest.raises(BudgetExceededError, match="Nothing of this pass was sent"):
             run_sync(LLMSession().answer(models, ["x" * 4000], QUESTIONS, role="a"))
     assert judge.n_calls == 0
 

@@ -240,8 +240,9 @@ class Budget:
             raise BudgetExceededError(
                 f"{what} is estimated at {format_usd(estimate_usd)}, more than the "
                 f"{format_usd(max(left, 0))} left under this run's cap "
-                f"of {format_usd(self.max_cost_usd or 0)}. Nothing was sent. Raise "
-                "it with think_reason_learn.config_context(max_cost_usd=...)."
+                f"of {format_usd(self.max_cost_usd or 0)}. Nothing of this pass was "
+                "sent. Raise it with "
+                "think_reason_learn.config_context(max_cost_usd=...)."
             )
 
     async def hold(self, estimate_usd: float | None) -> float:

@@ -228,11 +228,18 @@ class Budget:
         return cap - self.spent_usd - self._reserved_usd
 
     def check_estimate(self, estimate_usd: float, what: str) -> None:
-        """Refuse to start work estimated to pass the cap."""
-        if estimate_usd > self.remaining_usd:
+        """Refuse to start work estimated to pass the cap.
+
+        Only spending counts: what calls in flight hold settles, and the
+        work's own calls wait for it, as ``hold`` does.
+        """
+        if self.max_cost_usd is None:
+            return
+        left = self.max_cost_usd - self.spent_usd
+        if estimate_usd > left:
             raise BudgetExceededError(
                 f"{what} is estimated at {format_usd(estimate_usd)}, more than the "
-                f"{format_usd(max(self.remaining_usd, 0))} left under this run's cap "
+                f"{format_usd(max(left, 0))} left under this run's cap "
                 f"of {format_usd(self.max_cost_usd or 0)}. Nothing was sent. Raise "
                 "it with think_reason_learn.config_context(max_cost_usd=...)."
             )

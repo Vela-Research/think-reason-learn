@@ -357,6 +357,33 @@ def test_the_bill_passes_the_cap_by_at_most_the_calls_in_flight(
     assert session.usage.cost_usd <= _CAP + 3 * Price(0.5, 2.0).cost(_REPLY)
 
 
+def test_work_is_refused_for_what_is_spent_not_for_calls_in_flight(
+    slow_writes: SlowWrites,
+) -> None:
+    writer, judge = FakeLLM(generate=lambda r: "ok"), FakeLLM(answer=_answer)
+    slow_writes(lambda prompt: 0.05)
+    samples = [f"founder {i}: " + "x" * 400 for i in range(80)]
+    with fake_llms(writer=writer, judge=judge), config_context(max_cost_usd=0.04):
+        session = LLMSession()
+        write = resolve_models(
+            LLM("fake:writer", price=Price(1.0, 4.0)), param="g", task="generate"
+        )
+        ask = resolve_models(
+            LLM("fake:judge", price=Price(1.0)), param="a", task="answer"
+        )
+
+        async def both() -> None:
+            # The writing call holds $0.032 of the $0.04 cap while the answers,
+            # estimated at $0.02, are checked; it spends next to nothing.
+            await asyncio.gather(
+                session.generate(write, "p", role="g"),
+                session.answer(ask, samples, {"tech": QUESTIONS["tech"]}, role="a"),
+            )
+
+        run_sync(both())
+    assert judge.n_calls == len(samples)
+
+
 def test_writing_calls_hold_what_earlier_ones_wrote() -> None:
     writer = FakeLLM(generate=lambda r: "ok", tokens=(10, 15_000))
     with fake_llms(writer=writer):

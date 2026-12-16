@@ -1,8 +1,10 @@
 Changelog
 =========
 
-Unreleased
-----------
+0.4.2
+-----
+Works on Windows, and fixes for gateway errors and misspelt settings.
+
 - An error sent with HTTP 200 is now a failed call. Some gateways report a provider's failure as status 200 with
   ``{"error": {...}}`` and no answer. Chat models (OpenAI-compatible) and System One decision models read that as an
   empty reply: the call was not retried, its answers counted as NO, and a model that failed every call this way never

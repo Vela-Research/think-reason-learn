@@ -177,6 +177,46 @@ def format_samples(
     )
 
 
+def records_schema(
+    records: Sequence[Record], description: str, *, param_name: str = "record"
+) -> DataSchema:
+    """A schema read from the records themselves: each field, its type and a value.
+
+    For rules written about a table nobody has described by hand. The fields
+    are those of the first ``_SCHEMA_RECORDS`` records, in the order met.
+
+    Args:
+        records: The structured records.
+        description: What the records are, in plain words.
+        param_name: The lambda parameter name.
+    """
+    kinds: dict[str, set[str]] = {}
+    examples: dict[str, object] = {}
+    for record in records[:_SCHEMA_RECORDS]:
+        for name, value in record.items():
+            kinds.setdefault(name, set()).add(type(value).__name__)
+            examples.setdefault(name, value)
+    lines = [
+        f"    {json.dumps(name, ensure_ascii=False)}: {' | '.join(sorted(types))},"
+        f"  # e.g. {_shortened(examples[name])}"
+        for name, types in kinds.items()
+    ]
+    schema_text = "\n".join([f"{param_name} = {{", *lines, "}"])
+    return DataSchema(description, schema_text, param_name, ())
+
+
+def _shortened(value: object) -> str:
+    """A field's value as one line of JSON, cut to ``_EXAMPLE_CHARS``."""
+    text = " ".join(json.dumps(value, default=str, ensure_ascii=False).split())
+    return text if len(text) <= _EXAMPLE_CHARS else f"{text[:_EXAMPLE_CHARS]}..."
+
+
+_SCHEMA_RECORDS: Final = 200
+"""Records read for a schema: enough to meet a field that is often missing."""
+
+_EXAMPLE_CHARS: Final = 60
+"""Most characters of the value shown for a field."""
+
 _GUIDELINES: Final = (
     "## RULES FOR WRITING LAMBDA EXPRESSIONS\n\n"
     "1. Always handle empty lists: use `any()`, `len()`, or list "

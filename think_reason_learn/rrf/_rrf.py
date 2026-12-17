@@ -12,6 +12,11 @@ threshold is tuned for F1 by cross-validation. The paper's vote is
 dropped, and the prediction is positive when at least T of the top N questions
 say YES, with (N, T) tuned by cross-validation; the paper also writes questions
 from a held-out generation set (``generation_size=500``) and uses ``beta=0.5``.
+
+With ``code_rules`` or ``n_code_rules`` a table's columns are also read as data:
+small Python rules, run by ``think_reason_learn.features.FeatureEvaluator``,
+each give one more YES/NO column that is chosen and weighed like a question's
+and costs no model call. That part is not in the paper.
 """
 
 from __future__ import annotations
@@ -28,6 +33,7 @@ from pydantic import BaseModel
 
 from think_reason_learn.core._answers import yes_probabilities
 from think_reason_learn.core._classifier import BinaryTRLClassifier, Labels, Proba
+from think_reason_learn.core._code_rules import CodeRuleClassifier, compiling, distinct
 from think_reason_learn.core._combine import LinearCombiner, fit_combiner
 from think_reason_learn.core._data import (
     Classes,
@@ -41,6 +47,7 @@ from think_reason_learn.core._data import (
 )
 from think_reason_learn.core._prompts import examples_block, most_written
 from think_reason_learn.exceptions import DataError, NoOutputError
+from think_reason_learn.features import Rule
 from think_reason_learn.llm import (
     QUESTION_TOKENS,
     Endpoint,
@@ -60,7 +67,7 @@ type Combiner = Literal["vote", "elasticnet"]
 COMBINERS: Final[tuple[Combiner, ...]] = get_args(Combiner.__value__)
 
 
-class RRF(BinaryTRLClassifier):
+class RRF(CodeRuleClassifier, BinaryTRLClassifier):
     """Random Rule Forest: YES/NO questions, weighed by elastic net or put to a vote.
 
     For two classes. The positive class is ``pos_label``, by default the second
@@ -75,8 +82,28 @@ class RRF(BinaryTRLClassifier):
         instructions: Instructions for writing questions; written from ``task``
             during ``fit`` when not given (see ``write_instructions``).
         expert_questions: Questions of your own, scored like the written ones.
+        code_rules: Rules of your own that run as code on a sample's columns
+            instead of being answered by a model: ``features.Rule(name,
+            description, expression)``, the expression a lambda of one record
+            (``{column: value}``, a missing value left out), such as
+            ``"lambda record: record.get('revenue', 0) > 1_000_000"``. Each is
+            scored, chosen and weighed like a question and costs no call, at
+            ``fit`` or ``predict``. ``X`` must then be a table.
+        n_code_rules: Rules like these that the generator writes during ``fit``
+            from ``n_examples`` labelled rows, at most 30 a prompt. Rules are
+            code a model wrote after reading your data: they run only behind
+            ``features.FeatureEvaluator``'s checks and under ``rule_timeout``.
+            0, the default, writes none.
+        rule_timeout: Seconds a code rule may take on one sample, at ``fit``
+            and at ``predict``. The rules then run in a Python process of
+            their own, started for each ``fit`` and each ``predict``. A rule
+            stopped during ``fit`` is dropped and named in ``stopped_rules_``;
+            one stopped at ``predict`` counts as NO for every sample of that
+            call, with a warning. ``None`` runs the rules in this process,
+            where one that never ends hangs the run.
         n_prompts: Question-writing prompts; the paper uses 25. 0 writes none,
-            scoring only ``expert_questions``, and needs no generator.
+            scoring only ``expert_questions`` and code rules, and needs no
+            generator unless it writes rules.
         questions_per_prompt: Questions per prompt; the paper uses 10.
         n_examples: Labelled samples shown per prompt; the paper uses 20.
         example_class_ratio: Class shares among them; the paper balances them.
@@ -116,6 +143,9 @@ class RRF(BinaryTRLClassifier):
         *,
         instructions: str | None = None,
         expert_questions: tuple[str, ...] = (),
+        code_rules: tuple[Rule, ...] = (),
+        n_code_rules: int = 0,
+        rule_timeout: float | None = 1.0,
         n_prompts: int = 10,
         questions_per_prompt: int = 10,
         n_examples: int = 30,
@@ -138,6 +168,9 @@ class RRF(BinaryTRLClassifier):
         self.answerer = answerer
         self.instructions = instructions
         self.expert_questions = expert_questions
+        self.code_rules = code_rules
+        self.n_code_rules = n_code_rules
+        self.rule_timeout = rule_timeout
         self.n_prompts = n_prompts
         self.questions_per_prompt = questions_per_prompt
         self.n_examples = n_examples
@@ -165,20 +198,27 @@ class RRF(BinaryTRLClassifier):
     threshold_: float
 
     def answers(self, X: TextInput) -> pd.DataFrame:
-        """Probability of YES for each rule (columns) and sample (rows)."""
-        matrix = self._run(
-            X,
-            "answering",
-            lambda texts, session: self._answer(texts, self.rules_, session),
-        )
-        return pd.DataFrame(matrix, columns=pd.Index(self.rules_))
+        """Probability of YES for each rule (columns) and sample (rows).
+
+        A code rule's column, 1 or 0, is named by the rule and comes after the
+        questions'.
+        """
+        matrix = self._run(X, "answering", self._columns)
+        coded = [rule.name for rule in self._coded()]
+        return pd.DataFrame(matrix, columns=pd.Index([*self.rules_, *coded]))
 
     async def _afit(self, texts: list[str], y: Labels, session: LLMSession) -> None:
         positive = self._positive(y)
-        if not (self.n_prompts or self.expert_questions):
+        asks, codes = self._asks(), self._codes()
+        if not (asks or codes):
             raise ValueError("n_prompts=0 needs expert_questions=(...) to score.")
+        records = self._records() if codes else []
+        given = compiling(self.code_rules, given=True)
         writer = self._writer()
-        self._models("answerer", "answer")  # fail before paying for questions
+        if self.n_code_rules:
+            self._models("generator", "generate")  # fail before paying, as below
+        if asks:
+            self._models("answerer", "answer")  # fail before paying for questions
         rng = np.random.default_rng(self.random_state)
         generation, scoring = self._split_generation(y, len(self.classes_), rng)
         self.instructions_ = (
@@ -187,23 +227,53 @@ class RRF(BinaryTRLClassifier):
             else self.instructions or ""
         )
         questions = await self._write(texts, y, generation, writer, session, rng)
-        if not questions:
+        if asks and not questions:
             raise NoOutputError("The generator wrote no usable questions.")
-        questions, answers = await self._score(
-            texts, scoring, positive[scoring], questions, session, rng
+        written = await self._write_rules(
+            records, y, generation, self._positive_label(), session
         )
-        await self._select(questions, answers, positive[scoring])
+        rules = compiling(distinct([*given, *written], questions), given=False)
+        if not (questions or rules):
+            raise NoOutputError("The generator wrote no code rule that can run.")
+        answers = np.empty((len(scoring), 0))
+        if questions:
+            questions, answers = await self._score(
+                texts, scoring, positive[scoring], questions, session, rng
+            )
+        stopped: dict[str, str] = {}
+        if rules:
+            rules, coded, stopped = await self._run_rules(rules, take(records, scoring))
+            if not (questions or rules):
+                raise NoOutputError(f"Every code rule was stopped: {stopped}.")
+            answers = np.hstack([answers, coded])
+        if codes:
+            self.stopped_rules_ = stopped
+        await self._select(questions, answers, positive[scoring], rules)
 
     async def _apredict_proba(self, texts: list[str], session: LLMSession) -> Proba:
-        answers = await self._answer(texts, self.rules_, session)
-        return self._binary_proba(self._positive_scores(answers))
+        columns = await self._columns(texts, session)
+        return self._binary_proba(self._positive_scores(columns))
+
+    async def _columns(
+        self, texts: list[str], session: LLMSession
+    ) -> npt.NDArray[np.float64]:
+        """What the combiner reads: the questions' answers, then the code rules'."""
+        rules = self._coded()
+        records = self._records() if rules else []  # plain text fails before any call
+        answers = np.full((len(texts), 0), np.nan)
+        if self.rules_:
+            answers = await self._answer(texts, self.rules_, session)
+        if rules:
+            _, coded, _ = await self._run_rules(rules, records, keep=True)
+            answers = np.hstack([answers, coded])
+        return answers
 
     def _positive_scores(
         self, answers: npt.NDArray[np.float64]
     ) -> npt.NDArray[np.float64]:
         if self.combiner_ is not None:
             return self.combiner_.scores(np.nan_to_num(answers, nan=0.0))
-        if not self.rules_:
+        if not answers.shape[1]:
             return np.zeros(len(answers))
         return as_yes(answers).mean(axis=1)
 
@@ -211,6 +281,8 @@ class RRF(BinaryTRLClassifier):
         self, texts: list[str], y: Labels, classes: Classes
     ) -> list[UsageRecord]:
         writer = self._writer()
+        if not self._asks():
+            return self._rules_plan()  # code rules alone: nothing is answered
         answerer = self._models("answerer", "answer")
         rng = np.random.default_rng(self.random_state)
         _, scoring = self._split_generation(y, len(classes), rng)
@@ -226,6 +298,7 @@ class RRF(BinaryTRLClassifier):
             if writer
             else []
         )
+        planned += self._rules_plan()
         if self.screening_size is None or n_questions <= self.screened_questions:
             return [
                 *planned,
@@ -241,12 +314,18 @@ class RRF(BinaryTRLClassifier):
         ]
 
     def _predict_plan(self, texts: list[str]) -> list[UsageRecord]:
+        if not self.rules_:
+            return []  # code rules alone: no call
         answerer = self._models("answerer", "answer")
         return [estimate_answers(answerer, texts, list(self.rules_))]
 
     def _writer(self) -> tuple[Endpoint, ...]:
         """The generator, if questions are written: ``n_prompts=0`` needs none."""
         return self._models("generator", "generate") if self.n_prompts else ()
+
+    def _asks(self) -> bool:
+        """Whether the answerer has questions to answer during ``fit``."""
+        return bool(self.n_prompts or self.expert_questions)
 
     def _check_classes(self, classes: Classes) -> None:
         super()._check_classes(classes)
@@ -369,12 +448,14 @@ class RRF(BinaryTRLClassifier):
         questions: list[str],
         answers: npt.NDArray[np.float64],
         positive: npt.NDArray[np.bool_],
+        rules: Sequence[Rule] = (),
     ) -> None:
+        """Choose and weigh the columns: each question's, then each code rule's."""
         yes = as_yes(answers)
         precision, recall, scores = question_stats(yes, positive, self.beta)
         self.questions_ = pd.DataFrame(
             {
-                "question": questions,
+                "question": [*questions, *(rule.description for rule in rules)],
                 "precision": precision,
                 "recall": recall,
                 f"f{self.beta:g}": scores,
@@ -386,8 +467,24 @@ class RRF(BinaryTRLClassifier):
             used = await asyncio.to_thread(self._fit_vote, yes, positive)
         else:
             used = await self._fit_elasticnet(yes, answers, positive)
-        self.rules_ = tuple(questions[j] for j in used)
-        self.questions_["used"] = [j in used for j in range(len(questions))]
+        self.rules_ = tuple(questions[j] for j in used if j < len(questions))
+        self.questions_["used"] = [j in used for j in range(answers.shape[1])]
+        if self._codes():
+            self._keep_rules(used, len(questions), rules)
+
+    def _keep_rules(self, used: list[int], asked: int, rules: Sequence[Rule]) -> None:
+        """Set the code rules in use, their columns after the questions'."""
+        self.code_rules_ = tuple(rules[j - asked] for j in used if j >= asked)
+        code = [*[""] * asked, *(rule.expression for rule in rules)]
+        self.questions_.insert(1, "code", code)  # empty for a question
+        if self.combiner_ is not None:
+            # A stable sort: the questions keep their order, and so do the rules.
+            order = np.argsort([j >= asked for j in used], kind="stable")
+            self.combiner_ = LinearCombiner(
+                self.combiner_.coef[order],
+                self.combiner_.intercept,
+                self.combiner_.threshold,
+            )
 
     def _fit_vote(
         self, yes: npt.NDArray[np.bool_], positive: npt.NDArray[np.bool_]
@@ -443,9 +540,14 @@ class RRF(BinaryTRLClassifier):
         return [ranked[j] for j in kept]
 
     def _summary(self) -> Mapping[str, object]:
+        coded = [
+            {"name": r.name, "description": r.description, "expression": r.expression}
+            for r in self._coded()
+        ]
         return {
             "instructions": self.instructions_,
             "rules": list(self.rules_),
+            **({"code_rules": coded} if coded else {}),
             "min_votes": self.min_votes_,
             "threshold": self.threshold_,
             "questions": self.questions_.to_dict("records"),

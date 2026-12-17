@@ -18,6 +18,11 @@ Unreleased
   which passed every check and hung the fit. Rules then run in a Python process of their own; a rule that takes
   longer than this many seconds on one record gives 0 on every record of that call, and the new ``stopped_rules``
   says why. Leaving it unset changes nothing.
+- ``RRF(code_rules=, n_code_rules=)`` weighs rules that run as code on a table's columns beside the questions a model
+  answers: rules of your own, such as ``lambda record: record.get('revenue', 0) > 1_000_000``, or rules the generator
+  writes during ``fit``. A code rule costs no model call, and ``code_rules_`` holds those in use. One that takes longer
+  than ``rule_timeout`` (1 second) on one sample is dropped during ``fit``, and ``stopped_rules_`` says why. Without
+  the two settings nothing changes.
 
 0.4.2
 -----

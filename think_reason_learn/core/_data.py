@@ -69,6 +69,39 @@ def to_texts(X: TextInput) -> tuple[list[str], list[str] | None]:
     return [str(x) for x in values], names
 
 
+def table_of(X: TextInput) -> pd.DataFrame | None:
+    """``X`` as a table, read as ``to_texts`` reads it; ``None`` for plain text.
+
+    A DataFrame as it is, and a 2-D array of more than one column as a
+    DataFrame whose columns are 0, 1...
+    """
+    if isinstance(X, pd.DataFrame):
+        return X
+    if isinstance(X, np.ndarray) and X.ndim == 2 and X.shape[1] > 1:
+        return pd.DataFrame(X)
+    return None
+
+
+def to_records(table: pd.DataFrame) -> list[dict[str, object]]:
+    """Each row as ``{column: value}``, for code that reads fields instead of text.
+
+    Columns are named as in a row's text, and a missing value is left out as it
+    is there, so ``record.get(column, default)`` covers it. Numbers, text,
+    booleans, lists and dicts stay what they are (a numpy scalar becomes
+    Python's); any other value, such as a date, becomes its text, which is how
+    a prompt shows it.
+    """
+    names = [str(c) for c in table.columns]
+    return [
+        {
+            name: _plain(value)
+            for name, value in zip(names, row, strict=True)
+            if not _missing(value)
+        }
+        for row in table.itertuples(index=False, name=None)
+    ]
+
+
 def encode_labels(y: LabelInput) -> tuple[Classes, npt.NDArray[np.intp]]:
     """The sorted classes in the labels' own type, and each label's index.
 
@@ -187,8 +220,8 @@ def balanced_subset(
     return np.sort(np.concatenate(chosen)).astype(np.intp)
 
 
-def take(texts: Sequence[str], rows: npt.NDArray[np.intp]) -> list[str]:
-    """The texts at ``rows``, in that order."""
+def take[T](texts: Sequence[T], rows: npt.NDArray[np.intp]) -> list[T]:
+    """The texts (or records) at ``rows``, in that order."""
     indices: list[int] = rows.tolist()
     return [texts[i] for i in indices]
 
@@ -209,6 +242,22 @@ def _row_text(names: Sequence[str], values: tuple[object, ...]) -> str:
         for name, value in zip(names, values, strict=True)
         if not _missing(value)
     )
+
+
+def _plain(value: object) -> object:
+    """A field's value as plain Python: what JSON holds, else its text."""
+    if isinstance(value, np.generic):
+        return _kept(value.item())  # pyright: ignore[reportUnknownArgumentType]  # a Python scalar
+    return _kept(value)
+
+
+def _kept(value: object) -> object:
+    return value if _json_holds(value) else str(value)
+
+
+def _json_holds(value: object) -> bool:
+    kinds = (bool, int, float, str, list, dict, tuple)
+    return value is None or isinstance(value, kinds)
 
 
 def _missing(value: object) -> bool:

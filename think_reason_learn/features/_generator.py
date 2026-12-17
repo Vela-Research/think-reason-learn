@@ -12,6 +12,7 @@ from dataclasses import dataclass
 
 from think_reason_learn.exceptions import DataError
 from think_reason_learn.llm import (
+    Endpoint,
     LLMSession,
     Models,
     Usage,
@@ -129,19 +130,59 @@ class FeatureGenerator:
             positive=ask.pos_label,
             random_state=seed,
         )
-        written = await LLMSession(usage=self.usage).generate(
+        return await write_rules(
+            LLMSession(usage=self.usage),
             resolve_models(self._generator, param="generator", task="generate"),
-            build_user_prompt(shown, ask.n_rules, ask.prior_rules),
-            role="generator",
-            schema=GeneratedRules,
-            instructions=build_system_prompt(
-                self._schema, self._helpers, ask.n_rules, self._cognitive_modes
-            ),
+            self._schema,
+            shown,
+            ask.n_rules,
+            helpers=self._helpers,
+            cognitive_modes=self._cognitive_modes,
+            prior_rules=ask.prior_rules,
             draw=draw,
         )
-        rules = _distinct(written.rules)
-        logger.info(f"Generated {len(rules)} rules")
-        return rules
+
+
+async def write_rules(
+    session: LLMSession,
+    models: Sequence[Endpoint],
+    schema: DataSchema,
+    shown: str,
+    n_rules: int,
+    *,
+    helpers: Sequence[HelperFunction] = (),
+    cognitive_modes: set[CognitiveMode] | None = None,
+    prior_rules: Sequence[Rule] | None = None,
+    draw: int = 0,
+) -> list[Rule]:
+    """Rules written in ``session``, so the run that asks for them pays for them.
+
+    ``FeatureGenerator`` calls this in a session of its own. A model that writes
+    rules during ``fit`` calls it in the fit's session: the call is then in the
+    model's ``usage_`` and under its cost cap.
+
+    Args:
+        session: The run's session.
+        models: The generator's models.
+        schema: The records' structure, for the prompt.
+        shown: Labelled records as prompt text, from ``format_samples``.
+        n_rules: Rules to ask for.
+        helpers: Helper functions the rules may call.
+        cognitive_modes: Reasoning constraints for the prompt; none by default.
+        prior_rules: Rules from an earlier round, given as feedback.
+        draw: A different draw asks again instead of reading the cache.
+    """
+    written = await session.generate(
+        models,
+        build_user_prompt(shown, n_rules, prior_rules),
+        role="generator",
+        schema=GeneratedRules,
+        instructions=build_system_prompt(schema, helpers, n_rules, cognitive_modes),
+        draw=draw,
+    )
+    rules = _distinct(written.rules)
+    logger.info(f"Generated {len(rules)} rules")
+    return rules
 
 
 @dataclass(frozen=True, slots=True)

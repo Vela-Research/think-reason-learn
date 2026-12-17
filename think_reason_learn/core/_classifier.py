@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable, Generator, Iterable
+from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterable
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import ClassVar, Final, Self
 
 import numpy as np
 import numpy.typing as npt
+import pandas as pd
 from sklearn.base import BaseEstimator, ClassifierMixin
 from sklearn.utils import Tags
 
@@ -24,6 +26,7 @@ from think_reason_learn.core._data import (
     LabelInput,
     TextInput,
     encode_labels,
+    table_of,
     to_texts,
 )
 from think_reason_learn.core._persistence import Persistable
@@ -57,6 +60,22 @@ type Proba = npt.NDArray[np.float64]
 type Labels = npt.NDArray[np.intp]
 type Work[T] = Callable[[list[str], LLMSession], Awaitable[T]]
 """Work on a model's texts within one session, at prediction time."""
+
+_TABLE: Final[ContextVar[pd.DataFrame | None]] = ContextVar(
+    "think_reason_learn_table", default=None
+)
+"""The table of the run in progress; each run sees its own."""
+
+
+def run_table() -> pd.DataFrame | None:
+    """The table given to the ``fit``, ``predict`` or ``estimate_cost`` in progress.
+
+    ``None`` when the run was given plain text, and outside a run. A model's
+    methods get each sample as text; one that also reads columns as data, to
+    run code on them, takes them from here. Two predictions of one model at
+    once each see their own table.
+    """
+    return _TABLE.get()
 
 
 class TRLClassifier(Persistable, ClassifierMixin, BaseEstimator, ABC):
@@ -96,11 +115,11 @@ class TRLClassifier(Persistable, ClassifierMixin, BaseEstimator, ABC):
         Returns:
             The fitted model.
         """
-        return run_sync(self._fit(X, y))
+        return run_sync(_on_table(X, lambda: self._fit(X, y)))
 
     async def afit(self, X: TextInput, y: LabelInput) -> Self:
         """Fit the model, from async code. See ``fit``."""
-        return await run_async(self._fit(X, y))
+        return await run_async(_on_table(X, lambda: self._fit(X, y)))
 
     def predict_proba(self, X: TextInput) -> Proba:
         """Class probabilities, one row per sample, columns in ``classes_`` order."""
@@ -109,7 +128,8 @@ class TRLClassifier(Persistable, ClassifierMixin, BaseEstimator, ABC):
     async def apredict_proba(self, X: TextInput) -> Proba:
         """Class probabilities, from async code. See ``predict_proba``."""
         require_fitted(self)
-        return await run_async(self._arun(X, "predicting", self._checked_proba))
+        work = self._checked_proba
+        return await run_async(_on_table(X, lambda: self._arun(X, "predicting", work)))
 
     def predict(self, X: TextInput) -> Classes:
         """The predicted label of each sample."""
@@ -139,7 +159,7 @@ class TRLClassifier(Persistable, ClassifierMixin, BaseEstimator, ABC):
             ``by("role", "model")``.
         """
         texts, _ = to_texts(X)
-        with keys_optional():
+        with keys_optional(), _reading(X):
             if y is None:
                 require_fitted(self)
                 planned = self._predict_plan(texts)
@@ -252,7 +272,7 @@ class TRLClassifier(Persistable, ClassifierMixin, BaseEstimator, ABC):
     def _run[T](self, X: TextInput, doing: str, work: Work[T]) -> T:
         """Run ``work`` on the texts of ``X``, recorded in ``usage_``."""
         require_fitted(self)
-        return run_sync(self._arun(X, doing, work))
+        return run_sync(_on_table(X, lambda: self._arun(X, doing, work)))
 
     async def _arun[T](self, X: TextInput, doing: str, work: Work[T]) -> T:
         texts = self._texts(X)
@@ -413,6 +433,24 @@ def binary_decision(proba: Proba, pos: int, threshold: float) -> Labels:
     """Label codes: positive where its probability reaches ``threshold``."""
     positive = proba[:, pos] >= threshold - 1e-9
     return np.where(positive, pos, 1 - pos).astype(np.intp)
+
+
+@contextmanager
+def _reading(X: TextInput) -> Generator[None]:
+    """``X``'s table is what ``run_table`` gives, inside the block."""
+    token = _TABLE.set(table_of(X))
+    try:
+        yield
+    finally:
+        _TABLE.reset(token)
+
+
+async def _on_table[T](
+    X: TextInput, work: Callable[[], Coroutine[object, object, T]]
+) -> T:
+    """Run ``work()`` with ``X``'s table readable by ``run_table``."""
+    with _reading(X):
+        return await work()
 
 
 def _encoded(texts: list[str], y: LabelInput) -> tuple[Classes, Labels]:

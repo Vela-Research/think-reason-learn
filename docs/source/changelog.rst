@@ -14,6 +14,19 @@ Unreleased
   cap, sent its 200 rule-question calls after it raised. Those already sent are counted at their estimated cost
   (``cost_source="estimate"``). The cap's message now says "Nothing of this pass was sent", since another part may
   have sent some.
+- ``FeatureEvaluator(rule_timeout=)`` stops a rule that never ends, such as ``lambda r: sum(range(10**12))``,
+  which passed every check and hung the fit. Rules then run in a Python process of their own; a rule that takes
+  longer than this many seconds on one record gives 0 on every record of that call, and the new ``stopped_rules``
+  says why. Leaving it unset changes nothing.
+- ``RRF(code_rules=, n_code_rules=)`` weighs rules that run as code on a table's columns beside the questions a model
+  answers: rules of your own, such as ``lambda record: record.get('revenue', 0) > 1_000_000``, or rules the generator
+  writes during ``fit``. A code rule costs no model call, and ``code_rules_`` holds those in use. One that takes longer
+  than ``rule_timeout`` (1 second) on one sample is dropped during ``fit``, and ``stopped_rules_`` says why. Without
+  the two settings nothing changes.
+- ``GPTree`` and ``PolicyInduction`` take ``code_rules``, ``n_code_rules`` and ``rule_timeout`` as ``RRF`` does. In a
+  tree a rule is one more candidate split at every node and wins a tie with a question, and samples at a node split on
+  a rule are not put to the answerer. Policy Induction's ``"rules"`` predictor weighs code rules beside the policy's.
+  Models saved before this load and predict as they did.
 
 0.4.2
 -----

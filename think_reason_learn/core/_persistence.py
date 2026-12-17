@@ -91,6 +91,10 @@ class Persistable:
         model calls and their servers: check ``get_params()`` before predicting
         with a file from someone else, since your samples go to them.
 
+        A model fitted with code rules keeps them as text (``code_rules_``), and
+        predicting runs them behind ``FeatureEvaluator``'s checks: read them
+        too in a file from someone else.
+
         Raises:
             DataError: The folder was saved by 0.2, in another format, or the
                 file is damaged.

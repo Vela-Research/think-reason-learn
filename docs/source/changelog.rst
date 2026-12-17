@@ -23,6 +23,10 @@ Unreleased
   writes during ``fit``. A code rule costs no model call, and ``code_rules_`` holds those in use. One that takes longer
   than ``rule_timeout`` (1 second) on one sample is dropped during ``fit``, and ``stopped_rules_`` says why. Without
   the two settings nothing changes.
+- ``GPTree`` and ``PolicyInduction`` take ``code_rules``, ``n_code_rules`` and ``rule_timeout`` as ``RRF`` does. In a
+  tree a rule is one more candidate split at every node and wins a tie with a question, and samples at a node split on
+  a rule are not put to the answerer. Policy Induction's ``"rules"`` predictor weighs code rules beside the policy's.
+  Models saved before this load and predict as they did.
 
 0.4.2
 -----

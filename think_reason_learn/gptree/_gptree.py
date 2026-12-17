@@ -9,6 +9,11 @@ them for the node's samples; and the question that most decreases impurity
 splits the node. Nodes of one level grow concurrently. As in 0.2 the tree grows
 until its leaves are pure and each leaf predicts its most common class; the
 paper's tree is ``max_depth=18, min_samples_leaf=0.005, max_choices=2, beta=0.5``.
+
+With ``code_rules`` or ``n_code_rules`` a table's columns are also read as data:
+small Python rules, run by ``think_reason_learn.features.FeatureEvaluator``,
+each give one more candidate at every node, and a node split on one asks no
+model, at ``fit`` or ``predict``. That part is not in the paper.
 """
 
 from __future__ import annotations
@@ -28,10 +33,10 @@ from pydantic import BaseModel, Field
 from think_reason_learn.core._classifier import (
     Labels,
     Proba,
-    TRLClassifier,
     binary_decision,
     positive_index,
 )
+from think_reason_learn.core._code_rules import CodeRuleClassifier, compiling, distinct
 from think_reason_learn.core._combine import best_threshold
 from think_reason_learn.core._data import (
     Classes,
@@ -45,11 +50,15 @@ from think_reason_learn.core._data import (
     take,
 )
 from think_reason_learn.core._prompts import examples_block, together
-from think_reason_learn.exceptions import NoOutputError
+from think_reason_learn.exceptions import DataError, NoOutputError
+from think_reason_learn.features import Rule
 from think_reason_learn.llm import (
     GENERATE_OUTPUT_TOKENS,
+    NO,
     QUESTION_TOKENS,
+    YES,
     Answer,
+    Answers,
     ChoiceQuestion,
     Endpoint,
     LLMSession,
@@ -84,8 +93,15 @@ _MAX_INSIGHT_BATCHES: Final = 4
 ponytail: caps insight cost on large classes; raise if insights miss rare patterns.
 """
 
+_COMPUTED: Final = "computed:"
+"""Starts the id of a candidate no model is asked; a written question's has no colon."""
 
-class GPTree(TRLClassifier):
+type Computed = Mapping[str, tuple[YesNoQuestion, Sequence[str]]]
+"""What is known for every sample at no call, by name: its question, and YES or NO
+for each sample. A code rule's column is one."""
+
+
+class GPTree(CodeRuleClassifier):
     """A decision tree whose splits are questions written by a language model.
 
     Args:
@@ -98,6 +114,27 @@ class GPTree(TRLClassifier):
         instructions: Instructions for writing questions. Written from ``task``
             during ``fit`` when not given; see ``write_instructions``.
         expert_advice: Guidance added to every question-writing prompt.
+        code_rules: Rules of your own that run as code on a sample's columns
+            instead of being answered by a model: ``features.Rule(name,
+            description, expression)``, the expression a lambda of one record
+            (``{column: value}``, a missing value left out), such as
+            ``"lambda record: record.get('revenue', 0) > 1_000_000"``. Each is
+            a candidate at every node beside the questions written there, and
+            wins a tie with one. A node split on a rule costs no call, at
+            ``fit`` or ``predict``. ``X`` must then be a table.
+        n_code_rules: Rules like these that the generator writes once, before
+            the tree grows, from ``n_examples`` labelled rows, at most 30 a
+            prompt. The rules are written to find the positive class, so ``y``
+            must have two classes. Rules are code a model wrote after reading
+            your data: they run only behind ``features.FeatureEvaluator``'s
+            checks and under ``rule_timeout``. 0, the default, writes none.
+        rule_timeout: Seconds a code rule may take on one sample, at ``fit``
+            and at ``predict``. The rules then run in a Python process of
+            their own, started once for each ``fit`` and each ``predict``. A
+            rule stopped during ``fit`` is dropped and named in
+            ``stopped_rules_``; one stopped at ``predict`` counts as NO for
+            every sample of that call, with a warning. ``None`` runs the rules
+            in this process, where one that never ends hangs the run.
         criterion: Impurity to minimise: ``"gini"`` or ``"entropy"``.
         max_depth: Deepest level; ``None`` (0.2's) for no limit. The paper uses 18.
         min_samples_split: Fewest samples a node needs to split (int), or that
@@ -135,6 +172,9 @@ class GPTree(TRLClassifier):
         critic: Models | None = None,
         instructions: str | None = None,
         expert_advice: str | None = None,
+        code_rules: tuple[Rule, ...] = (),
+        n_code_rules: int = 0,
+        rule_timeout: float | None = 1.0,
         criterion: Criterion = "gini",
         max_depth: int | None = None,
         min_samples_split: int | float = 2,
@@ -160,6 +200,9 @@ class GPTree(TRLClassifier):
         self.critic = critic
         self.instructions = instructions
         self.expert_advice = expert_advice
+        self.code_rules = code_rules
+        self.n_code_rules = n_code_rules
+        self.rule_timeout = rule_timeout
         self.criterion = criterion
         self.max_depth = max_depth
         self.min_samples_split = min_samples_split
@@ -208,13 +251,40 @@ class GPTree(TRLClassifier):
             self._models("generator", "generate"),
             self._models("answerer", "answer"),
         )
+        given = compiling(self.code_rules, given=True)
+        records = self._records() if self._codes() else []
         grower = _Grower.start(self, texts, y, session, roles)
         self.instructions_, self.insights_ = await together(
             self._instructions(session, grower.writer),
             grower.insights() if self.insights else _nothing(),
         )
+        rules = await self._rules(given, records, y, session)
+        stopped: dict[str, str] = {}
+        if rules:
+            rules, columns, stopped = await self._run_rules(rules, records)
+            grower.computed = _as_computed(rules, columns)
         self.tree_ = await grower.grow()
+        if self._codes():
+            # The code rules in use: those a node of the tree is split on.
+            named = {node.computed for node in self.tree_.nodes}
+            self.code_rules_ = tuple(rule for rule in rules if rule.name in named)
+            self.stopped_rules_ = stopped
         self.threshold_ = grower.threshold()
+
+    async def _rules(
+        self,
+        given: list[Rule],
+        records: list[dict[str, object]],
+        y: Labels,
+        session: LLMSession,
+    ) -> list[Rule]:
+        """Your code rules, then those the generator writes from the training rows."""
+        if not self.n_code_rules:
+            return given
+        label = str(self.classes_[positive_index(self.classes_, self.pos_label)])
+        rows = np.arange(len(y), dtype=np.intp)
+        written = await self._write_rules(records, y, rows, label, session)
+        return compiling(distinct([*given, *written]), given=False)
 
     def _fit_plan(
         self, texts: list[str], y: Labels, classes: Classes
@@ -238,6 +308,7 @@ class GPTree(TRLClassifier):
         planned = [
             *self._instructions_plan(),
             *self._insights_plan(writer, y, example),
+            *self._rules_plan(),
             estimate_generations(writer, prompt, calls=nodes),
         ]
         if (
@@ -256,12 +327,17 @@ class GPTree(TRLClassifier):
         return [*planned, estimate_answers(answerer, texts, questions, times=levels)]
 
     def _predict_plan(self, texts: list[str]) -> list[UsageRecord]:
-        """One question per level along each path, as often as in training."""
+        """One question per level along each path, as often as in training.
+
+        A node no model is asked at, such as one split on a code rule, costs
+        no call.
+        """
         nodes = self.tree_.nodes
-        asked = [node.question.text for node in nodes if node.question is not None]
+        asking = [n for n in nodes if n.question is not None and n.computed is None]
+        asked = [n.question.text for n in asking if n.question is not None]
         if not asked:
             return []
-        visits = sum(n.n_samples for n in nodes if not n.is_leaf) / nodes[0].n_samples
+        visits = sum(n.n_samples for n in asking) / nodes[0].n_samples
         question = round(sum(map(text_tokens, asked)) / len(asked))
         answerer = self._models("answerer", "answer")
         return [estimate_answers(answerer, texts, [question], times=visits)]
@@ -303,12 +379,18 @@ class GPTree(TRLClassifier):
         return [estimate_generations(writer, size * example, calls=calls)]
 
     def _check_classes(self, classes: Classes) -> None:
+        super()._check_classes(classes)
         class_shares(classes, self.example_class_ratio)  # a bad ratio fails now
         if len(classes) == 2:
             positive_index(classes, self.pos_label)  # a bad pos_label fails now
         if self.criterion not in CRITERIA:
             raise ValueError(
                 f"criterion must be one of {CRITERIA}, got {self.criterion!r}."
+            )
+        if self.n_code_rules and len(classes) != 2:
+            raise DataError(
+                f"n_code_rules writes rules that find one class of two; y has "
+                f"{len(classes)}. Give rules of your own with code_rules=(...)."
             )
 
     def _decide(self, proba: Proba) -> Labels:
@@ -325,7 +407,10 @@ class GPTree(TRLClassifier):
         self, texts: list[str], session: LLMSession
     ) -> npt.NDArray[np.intp]:
         """Walk each sample down the tree, one level at a time."""
-        answerer = self._models("answerer", "answer")
+        nodes = self.tree_.nodes
+        computed = await self._computed()  # plain text fails before any call
+        asks = any(n.question is not None and n.computed is None for n in nodes)
+        answerer = self._models("answerer", "answer") if asks else ()
         at = np.zeros(len(texts), dtype=np.intp)
         frontier = {0: np.arange(len(texts))}
         while frontier := {
@@ -333,7 +418,7 @@ class GPTree(TRLClassifier):
         }:
             moves = await together(
                 *(
-                    self._descend(node_id, idx, texts, answerer, session)
+                    self._descend(node_id, idx, texts, answerer, session, computed)
                     for node_id, idx in frontier.items()
                 )
             )
@@ -351,36 +436,66 @@ class GPTree(TRLClassifier):
         texts: list[str],
         answerer: tuple[Endpoint, ...],
         session: LLMSession,
+        computed: Mapping[str, Sequence[str]],
     ) -> dict[int, npt.NDArray[np.intp]]:
         node = self.tree_.nodes[node_id]
         if node.question is None or node.default is None:
             raise ValueError(f"Node {node_id} is a leaf; it asks nothing.")
-        try:
-            answers = await session.answer(
-                answerer, take(texts, idx), {"q": node.question}, role="answerer"
-            )
-        except NoOutputError:
-            logger.warning(
-                f"No answers at node {node_id}; following its largest branch."
-            )
-            return {node.children[node.default]: idx}
+        labels: Sequence[str | None]
+        if node.computed is not None:
+            labels = take(computed[node.computed], idx)
+        else:
+            try:
+                answers = await session.answer(
+                    answerer, take(texts, idx), {"q": node.question}, role="answerer"
+                )
+            except NoOutputError:
+                logger.warning(
+                    f"No answers at node {node_id}; following its largest branch."
+                )
+                return {node.children[node.default]: idx}
+            labels = [_label(a["q"]) for a in answers]
         children = np.array(
             [
-                node.children.get(
-                    _label(a["q"]) or node.default,
-                    node.children[node.default],
-                )
-                for a in answers
+                node.children.get(label or node.default, node.children[node.default])
+                for label in labels
             ]
         )
         return {int(c): idx[children == c] for c in np.unique(children)}
 
+    async def _computed(self) -> dict[str, Sequence[str]]:
+        """YES or NO for each sample of the run, for every node no model is asked at.
+
+        Rules run once for the run, not at each node.
+
+        Raises:
+            DataError: The run was given plain text, or the tree has a node that
+                names a rule the model does not have.
+        """
+        named = {n.computed for n in self.tree_.nodes if n.computed is not None}
+        rules = [rule for rule in self._coded() if rule.name in named]
+        if unknown := sorted(named - {rule.name for rule in rules}):
+            raise DataError(
+                f"The tree has nodes computed by {unknown}, not in code_rules_."
+            )
+        if not rules:
+            return {}
+        _, columns, _ = await self._run_rules(rules, self._records(), keep=True)
+        return {
+            name: labels for name, (_, labels) in _as_computed(rules, columns).items()
+        }
+
     def _summary(self) -> Mapping[str, object]:
         frame = self.tree_.to_frame(list(self.classes_)).reset_index()
         nodes: object = json.loads(frame.to_json(orient="records") or "[]")
+        coded = [
+            {"name": r.name, "description": r.description, "expression": r.expression}
+            for r in self._coded()
+        ]
         return {
             "instructions": self.instructions_,
             "insights": self.insights_,
+            **({"code_rules": coded} if coded else {}),
             "nodes": nodes,
         }
 
@@ -401,6 +516,9 @@ class _Grower:
     min_split: int
     leaf_of: npt.NDArray[np.intp]
     tree: Tree = field(default_factory=Tree)
+    computed: Computed = field(
+        default_factory=dict[str, tuple[YesNoQuestion, Sequence[str]]]
+    )
 
     @classmethod
     def start(
@@ -530,19 +648,32 @@ class _Grower:
         )
         if split is None:
             return None
-        return _Proposal(node, idx, split, questions[split.qid], labels[split.qid])
+        name = split.qid.removeprefix(_COMPUTED)
+        return _Proposal(
+            node,
+            idx,
+            split,
+            questions[split.qid],
+            labels[split.qid],
+            name if name != split.qid else None,
+        )
 
     async def _asked(
         self, node: Node, idx: npt.NDArray[np.intp]
     ) -> tuple[dict[str, Question], dict[str, list[str | None]]] | None:
-        """The node's candidate questions and each sample's answers.
+        """The node's candidates and each sample's answers.
 
-        ``None`` when none were written or answered: the node stays a leaf. At
-        the root that is a failure, not a tree, so it raises.
+        First what is known at no call (``computed``, such as code rules), so
+        that it wins a tie, then the questions written here. ``None`` when no
+        question was written or answered and nothing is computed: the node
+        stays a leaf. At the root, no question is a failure, not a tree, so it
+        raises, with code rules or without.
 
         Raises:
             NoOutputError: The root got no usable questions or answers.
         """
+        questions: dict[str, Question] = {}
+        answers: list[Answers] = []
         try:
             questions = await self._questions(node, idx)
             node.candidates = tuple(q.text for q in questions.values())
@@ -554,11 +685,22 @@ class _Grower:
         except NoOutputError as error:
             if node.parent is None:
                 raise NoOutputError(f"The tree could not start: {error}") from error
-            logger.warning(f"Node {node.id} stays a leaf: {error}")
-            return None
-        return questions, {
-            qid: [_label(a.get(qid)) for a in answers] for qid in questions
-        }
+            if not self.computed:
+                logger.warning(f"Node {node.id} stays a leaf: {error}")
+                return None
+            logger.warning(
+                f"Node {node.id} has only what is computed to split on: {error}"
+            )
+            questions = {}
+        candidates: dict[str, Question] = {}
+        labels: dict[str, list[str | None]] = {}
+        for name, (question, known) in self.computed.items():
+            candidates[f"{_COMPUTED}{name}"] = question
+            labels[f"{_COMPUTED}{name}"] = [*take(known, idx)]
+        for qid, question in questions.items():
+            candidates[qid] = question
+            labels[qid] = [_label(a.get(qid)) for a in answers]
+        return candidates, labels
 
     def _is_final(self, node: Node, idx: npt.NDArray[np.intp]) -> bool:
         max_depth = self.model.max_depth
@@ -667,6 +809,7 @@ class _Grower:
     def _apply(self, proposal: _Proposal) -> list[tuple[Node, npt.NDArray[np.intp]]]:
         node, idx, split = proposal.node, proposal.idx, proposal.split
         node.question, node.default = proposal.question, split.default
+        node.computed = proposal.computed
         routed = np.array(
             [split.default if a is None else a for a in proposal.labels], dtype=object
         )
@@ -713,6 +856,7 @@ class _Proposal:
     split: Split
     question: Question
     labels: list[str | None]
+    computed: str | None = None
 
 
 def _critic(
@@ -749,6 +893,19 @@ def _sample_weights(
 
 def _label(answer: Answer | None) -> str | None:
     return answer.label if answer is not None else None
+
+
+def _as_computed(
+    rules: Sequence[Rule], columns: npt.NDArray[np.float64]
+) -> dict[str, tuple[YesNoQuestion, Sequence[str]]]:
+    """Each rule's column as a yes/no question the tree can split on, by rule name."""
+    return {
+        rule.name: (
+            YesNoQuestion(rule.description),
+            [YES if value else NO for value in columns[:, j].tolist()],
+        )
+        for j, rule in enumerate(rules)
+    }
 
 
 class _Written(BaseModel):

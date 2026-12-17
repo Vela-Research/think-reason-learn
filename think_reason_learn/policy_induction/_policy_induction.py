@@ -13,6 +13,11 @@ only when the answerer, judging the cases under it, scores better than under
 the current policy (the paper's memory step), and ``predictor="policy"`` judges
 each sample under the whole policy. The paper refines one case at a time over
 four rounds (``batch_size=1``, ``n_rounds=4``).
+
+With ``code_rules`` or ``n_code_rules`` a table's columns are also read as data:
+small Python rules, run by ``think_reason_learn.features.FeatureEvaluator``,
+each give one more column that the ``"rules"`` predictor weighs beside the
+policy's rules, at no call. That part is not in the paper.
 """
 
 from __future__ import annotations
@@ -35,6 +40,7 @@ from think_reason_learn.core._classifier import (
     Proba,
     positive_index,
 )
+from think_reason_learn.core._code_rules import CodeRuleClassifier, compiling, distinct
 from think_reason_learn.core._combine import (
     LinearCombiner,
     fbeta,
@@ -49,6 +55,7 @@ from think_reason_learn.core._data import (
 )
 from think_reason_learn.core._prompts import examples_block
 from think_reason_learn.exceptions import NoOutputError
+from think_reason_learn.features import Rule
 from think_reason_learn.llm import (
     QUESTION_TOKENS,
     YES_AT,
@@ -81,7 +88,7 @@ type _Step = tuple[int, int, float, float, bool]
 PREDICTORS: Final[tuple[Predictor, ...]] = get_args(Predictor.__value__)
 
 
-class PolicyInduction(BinaryTRLClassifier):
+class PolicyInduction(CodeRuleClassifier, BinaryTRLClassifier):
     """A policy of rules, refined batch by batch, its rules weighed to predict.
 
     For two classes; the positive class is ``pos_label`` (by default the second
@@ -96,6 +103,27 @@ class PolicyInduction(BinaryTRLClassifier):
         initial_policy: Rules to start from, e.g. an expert's. When empty, the
             generator writes them from ``n_examples`` labelled samples. With
             ``n_rounds=0`` the policy is used as given, and no generator is needed.
+        code_rules: Rules of your own that run as code on a sample's columns
+            instead of being judged by a model: ``features.Rule(name,
+            description, expression)``, the expression a lambda of one record
+            (``{column: value}``, a missing value left out), such as
+            ``"lambda record: record.get('revenue', 0) > 1_000_000"``. The
+            ``"rules"`` predictor weighs each beside the policy's rules, and
+            one costs no call, at ``fit`` or ``predict``. The policy itself
+            stays text. ``X`` must then be a table. ``predictor="policy"``
+            weighs nothing, so it takes no code rules.
+        n_code_rules: Rules like these that the generator writes during ``fit``
+            from ``n_examples`` of the ``n_samples`` training cases, at most 30
+            a prompt. Rules are code a model wrote after reading your data:
+            they run only behind ``features.FeatureEvaluator``'s checks and
+            under ``rule_timeout``. 0, the default, writes none.
+        rule_timeout: Seconds a code rule may take on one sample, at ``fit``
+            and at ``predict``. The rules then run in a Python process of
+            their own, started once for each ``fit`` and each ``predict``. A
+            rule stopped during ``fit`` is dropped and named in
+            ``stopped_rules_``; one stopped at ``predict`` counts as NO for
+            every sample of that call, with a warning. ``None`` runs the rules
+            in this process, where one that never ends hangs the run.
         n_examples: Labelled samples shown to write the first policy; the paper
             uses 40 (20 of each class).
         n_samples: Training cases used to refine (and with ``memory`` to judge
@@ -130,6 +158,9 @@ class PolicyInduction(BinaryTRLClassifier):
         *,
         instructions: str | None = None,
         initial_policy: tuple[str, ...] = (),
+        code_rules: tuple[Rule, ...] = (),
+        n_code_rules: int = 0,
+        rule_timeout: float | None = 1.0,
         n_examples: int = 40,
         n_samples: int = 240,
         memory: bool = False,
@@ -148,6 +179,9 @@ class PolicyInduction(BinaryTRLClassifier):
         self.answerer = answerer
         self.instructions = instructions
         self.initial_policy = initial_policy
+        self.code_rules = code_rules
+        self.n_code_rules = n_code_rules
+        self.rule_timeout = rule_timeout
         self.n_examples = n_examples
         self.n_samples = n_samples
         self.memory = memory
@@ -172,6 +206,10 @@ class PolicyInduction(BinaryTRLClassifier):
         positive = self._positive(y)
         writer = self._writer()
         self._models("answerer", "answer")  # fail before paying for the policy
+        given = compiling(self.code_rules, given=True)
+        records = self._records() if self._codes() else []
+        if self.n_code_rules:
+            self._models("generator", "generate")  # as above
         rng = np.random.default_rng(self.random_state)
         self.instructions_ = (
             await self._instructions(session, writer)
@@ -183,8 +221,11 @@ class PolicyInduction(BinaryTRLClassifier):
         self.policy_, self.combiner_, self.weighted_rules_ = policy, None, ()
         if self.predictor == "policy":
             self.threshold_ = YES_AT  # the paper takes the answerer's call as is
-        else:
-            await self._fit_rules(texts, positive, cases, session)
+            return
+        label = self._positive_label()
+        written = await self._write_rules(records, y, cases, label, session)
+        rules = compiling(distinct([*given, *written]), given=False)
+        await self._fit_rules(texts, positive, cases, session, rules, records)
 
     async def _induce(
         self,
@@ -269,6 +310,7 @@ class PolicyInduction(BinaryTRLClassifier):
         policy, example = self.max_rules * QUESTION_TOKENS, mean_tokens(texts)
         instructions = self._instructions_tokens()  # every prompt carries them
         planned = self._instructions_plan() if writer else []
+        planned += self._rules_plan()
         if not self.initial_policy:
             first = instructions + self.n_examples * example
             planned.append(estimate_generations(writer, first))
@@ -299,8 +341,15 @@ class PolicyInduction(BinaryTRLClassifier):
             raise ValueError(
                 f"predictor must be one of {PREDICTORS}, got {self.predictor!r}."
             )
+        if self._codes() and self.predictor == "policy":
+            raise ValueError(
+                "Code rules are weighed beside the policy's rules, and predictor="
+                '"policy" weighs nothing: use predictor="rules".'
+            )
 
     def _predict_plan(self, texts: list[str]) -> list[UsageRecord]:
+        if self.combiner_ is not None and not self.weighted_rules_:
+            return []  # code rules alone: no call
         answerer = self._models("answerer", "answer")
         if self.combiner_ is None:
             question = self._policy_question(self.policy_)
@@ -311,8 +360,22 @@ class PolicyInduction(BinaryTRLClassifier):
     async def _apredict_proba(self, texts: list[str], session: LLMSession) -> Proba:
         if self.combiner_ is None:
             return self._binary_proba(await self._judge(self.policy_, texts, session))
-        answers = await self._rule_answers(texts, self.weighted_rules_, session)
-        return self._binary_proba(self.combiner_.scores(answers))
+        columns = await self._columns(texts, session)
+        return self._binary_proba(self.combiner_.scores(columns))
+
+    async def _columns(
+        self, texts: list[str], session: LLMSession
+    ) -> npt.NDArray[np.float64]:
+        """What the combiner reads: the weighed rules' answers, then the code rules'."""
+        rules = self._coded()
+        records = self._records() if rules else []  # plain text fails before any call
+        answers = np.empty((len(texts), 0))
+        if self.weighted_rules_:  # code rules alone: the answerer is not asked
+            answers = await self._rule_answers(texts, self.weighted_rules_, session)
+        if rules:
+            _, coded, _ = await self._run_rules(rules, records, keep=True)
+            answers = np.hstack([answers, coded])
+        return answers
 
     async def _first(
         self,
@@ -445,10 +508,19 @@ class PolicyInduction(BinaryTRLClassifier):
         positive: npt.NDArray[np.bool_],
         cases: npt.NDArray[np.intp],
         session: LLMSession,
+        rules: Sequence[Rule] = (),
+        records: Sequence[dict[str, object]] = (),
     ) -> None:
-        """Weigh the rules on samples the policy was not written from, if enough."""
+        """Weigh the rules on samples the policy was not written from, if enough.
+
+        The policy's rules first, then the code ``rules``, which read ``records``.
+        """
         rows = held_out_rows(positive, cases, self.cv)
         answers = await self._rule_answers(take(texts, rows), self.policy_, session)
+        stopped: dict[str, str] = {}
+        if rules:
+            rules, coded, stopped = await self._run_rules(rules, take(records, rows))
+            answers = np.hstack([answers, coded])
         self.combiner_, used = await fit_combiner(
             answers,
             positive[rows],
@@ -459,13 +531,31 @@ class PolicyInduction(BinaryTRLClassifier):
             random_state=self.random_state,
             drop_zero=True,
         )
-        self.weighted_rules_ = tuple(take(self.policy_, used))
+        self._keep(used.tolist(), rules)
+        if self._codes():
+            self.stopped_rules_ = stopped
         self.threshold_ = self.combiner_.threshold
 
+    def _keep(self, used: Sequence[int], rules: Sequence[Rule]) -> None:
+        """Set what the combiner weighs: the policy's rules kept, then the code rules.
+
+        ``used`` are the kept columns in rising order, so the weights are
+        already in the order ``_columns`` gives them at ``predict``.
+        """
+        asked = len(self.policy_)
+        self.weighted_rules_ = tuple(self.policy_[j] for j in used if j < asked)
+        if self._codes():
+            self.code_rules_ = tuple(rules[j - asked] for j in used if j >= asked)
+
     def _summary(self) -> Mapping[str, object]:
+        coded = [
+            {"name": r.name, "description": r.description, "expression": r.expression}
+            for r in self._coded()
+        ]
         return {
             "instructions": self.instructions_,
             "policy": list(self.policy_),
+            **({"code_rules": coded} if coded else {}),
             "threshold": self.threshold_,
             "history": self.history_.to_dict("records"),
         }

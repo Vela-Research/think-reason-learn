@@ -27,6 +27,9 @@ class Node:
         parent: Parent id; ``None`` for the root.
         branch: The parent's answer that leads here.
         candidates: Questions considered here.
+        computed: For a node whose question no model is asked, the name of
+            what answers it for every sample at no call, such as a code rule;
+            ``None`` when the answerer is asked.
     """
 
     id: int
@@ -39,6 +42,7 @@ class Node:
     parent: int | None = None
     branch: str | None = None
     candidates: tuple[str, ...] = ()
+    computed: str | None = None
 
     @property
     def is_leaf(self) -> bool:
@@ -92,6 +96,7 @@ class Tree:
         """Make ``node_id`` a leaf, drop the nodes below it and renumber the rest."""
         node = self.nodes[node_id]
         node.question, node.default, node.children = None, None, {}
+        node.computed = None
         reachable: list[Node] = []
         queue = [0]
         while queue:
@@ -112,7 +117,11 @@ class Tree:
         return sum(node.is_leaf for node in self.nodes)
 
     def to_frame(self, classes: Sequence[object]) -> pd.DataFrame:
-        """One row per node: its question, branches and class counts."""
+        """One row per node: its question, branches and class counts.
+
+        A tree with a node no model is asked at has a column ``computed`` too.
+        """
+        computed = any(n.computed is not None for n in self.nodes)
         rows = [
             {
                 "node": n.id,
@@ -120,6 +129,7 @@ class Tree:
                 "parent": n.parent,
                 "branch": n.branch,
                 "question": n.question.text if n.question else None,
+                **({"computed": n.computed} if computed else {}),
                 "children": dict(n.children) or None,
                 "n_samples": n.n_samples,
                 **{str(c): v for c, v in zip(classes, n.value, strict=True)},
@@ -139,8 +149,10 @@ class Tree:
             shares = ", ".join(
                 f"{c}: {p:.0%}" for c, p in zip(classes, self.proba(n.id), strict=True)
             )
-            head = n.question.text if n.question else "leaf"
-            label = "\\n".join(map(_dot, [head, f"samples: {n.n_samples}", shares]))
+            head = [n.question.text if n.question else "leaf"]
+            if n.computed is not None:
+                head.append(f"computed: {n.computed}")
+            label = "\\n".join(map(_dot, [*head, f"samples: {n.n_samples}", shares]))
             lines.append(f'  {n.id} [label="{label}"];')
             lines.extend(
                 f'  {n.id} -> {child} [label="{_dot(answer)}"];'

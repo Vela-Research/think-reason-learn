@@ -14,6 +14,10 @@ Unreleased
   cap, sent its 200 rule-question calls after it raised. Those already sent are counted at their estimated cost
   (``cost_source="estimate"``). The cap's message now says "Nothing of this pass was sent", since another part may
   have sent some.
+- ``FeatureEvaluator(rule_timeout=)`` stops a rule that never ends, such as ``lambda r: sum(range(10**12))``,
+  which passed every check and hung the fit. Rules then run in a Python process of their own; a rule that takes
+  longer than this many seconds on one record gives 0 on every record of that call, and the new ``stopped_rules``
+  says why. Leaving it unset changes nothing.
 
 0.4.2
 -----

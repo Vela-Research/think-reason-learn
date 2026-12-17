@@ -15,8 +15,10 @@ with only the built-ins in ``SAFE_BUILTINS`` and the helpers given, so
 come from a model that read your data: treat them as untrusted code, and keep
 these checks.
 
-ponytail: a rule that computes for ever (``lambda r: 10**10**10``) hangs the
-fit; run rules in a subprocess with a timeout if that ever matters.
+No check can tell that a rule ends: ``lambda r: sum(range(10**12))`` passes them
+all, and so would the same rule with a number from the record in it. Set
+``rule_timeout`` to run rules in a process of their own (see ``_worker``), where
+one that runs over is stopped.
 """
 
 from __future__ import annotations
@@ -28,8 +30,12 @@ from dataclasses import dataclass, field
 from typing import Final
 
 import pandas as pd
+from joblib import (
+    wrap_non_picklable_objects,  # pyright: ignore[reportUnknownVariableType]  # joblib has no annotations
+)
 
 from ._types import HelperFunction, Record, Rule
+from ._worker import RAISED, run_rules
 
 logger = logging.getLogger(__name__)
 
@@ -133,23 +139,35 @@ class FeatureEvaluator:
     Args:
         rules: Rules whose ``expression`` is a Python lambda of one argument.
         helpers: Helper functions the lambdas may call, by their ``name``.
+        rule_timeout: Seconds a rule may take on one record, helpers included.
+            One that takes longer is stopped and gives 0 on every record of that
+            call; ``stopped_rules`` names it. Each call then starts a Python
+            process and sends it the rules, helpers and records, so use
+            ``evaluate_df`` for a table, not ``evaluate`` for each record, and
+            give it records that can be pickled. ``None`` runs the rules in
+            this process, where one that never ends never returns.
 
     Raises:
-        ValueError: Two rules share a name.
+        ValueError: Two rules share a name, or ``rule_timeout`` is not positive.
     """
 
     def __init__(
         self,
         rules: Sequence[Rule],
         helpers: Sequence[HelperFunction] | None = None,
+        rule_timeout: float | None = None,
     ) -> None:
         """Check and compile every rule; a rule that fails is kept, giving 0."""
+        if rule_timeout is not None and not rule_timeout > 0:
+            raise ValueError(f"rule_timeout must be positive, not {rule_timeout}.")
         names = [rule.name for rule in rules]
         if duplicates := sorted({n for n in names if names.count(n) > 1}):
             raise ValueError(f"Rules need distinct names; repeated: {duplicates}.")
         self._rules = list(rules)
         self._helpers = {h.name: h.func for h in helpers or ()}
         self._compiled = [_compile(rule, self._scope()) for rule in self._rules]
+        self._rule_timeout = rule_timeout
+        self._stopped: dict[str, str] = {}
 
     def _scope(self) -> dict[str, object]:
         """A fresh globals mapping, so one rule cannot rebind a name for another."""
@@ -158,9 +176,10 @@ class FeatureEvaluator:
     def evaluate(self, record: Record) -> dict[str, int]:
         """Each rule's result on ``record``: 1 or 0.
 
-        A rule that failed to compile, or raises on this record, gives 0.
+        A rule that failed to compile, raises on this record, or runs longer
+        than ``rule_timeout`` gives 0.
         """
-        return {entry.rule.name: entry.run(record) for entry in self._compiled}
+        return self._rows([record])[0]
 
     def evaluate_df(self, records: Sequence[Record]) -> pd.DataFrame:
         """One column per rule (0 or 1) and one row per record.
@@ -170,7 +189,7 @@ class FeatureEvaluator:
         """
         before = {e.rule.name: e.failures[0] for e in self._compiled}
         columns = pd.Index([rule.name for rule in self._rules])
-        frame = pd.DataFrame([self.evaluate(r) for r in records], columns=columns)
+        frame = pd.DataFrame(self._rows(records), columns=columns)
         if records:
             always = [
                 e.rule.name
@@ -184,6 +203,33 @@ class FeatureEvaluator:
                     f"everywhere: {', '.join(sorted(always))}."
                 )
         return frame
+
+    def _rows(self, records: Sequence[Record]) -> list[dict[str, int]]:
+        """Each record's answers, by rule name."""
+        compiled = [(e, e.function) for e in self._compiled if e.function is not None]
+        if self._rule_timeout is None or not compiled or not records:
+            return [{e.rule.name: e.run(r) for e in self._compiled} for r in records]
+        answers = run_rules(
+            [function for _, function in compiled],
+            # Pickles helpers written in a script or a notebook too.
+            wrap_non_picklable_objects(self._scope(), keep_wrapper=False),
+            _RULE_ERRORS,
+            records,
+            self._rule_timeout,
+        )
+        columns = {rule.name: bytes(len(records)) for rule in self._rules}  # all 0
+        for (entry, _), answer in zip(compiled, answers, strict=True):
+            name = entry.rule.name
+            if isinstance(answer, str):
+                logger.warning(f"Rule {name} {answer}, so it scores 0 on every record.")
+                self._stopped[name] = answer
+            else:
+                entry.failures[0] += answer.count(RAISED)
+                columns[name] = answer.replace(bytes([RAISED]), b"\0")
+        return [
+            dict(zip(columns, row, strict=True))
+            for row in zip(*columns.values(), strict=True)
+        ]
 
     @property
     def rules(self) -> list[Rule]:
@@ -202,9 +248,19 @@ class FeatureEvaluator:
         A rule that compiles can still fail on the data, for instance when a
         field it reads is text in some records and a number in others. It
         scores 0 on those records, which no column tells apart from a rule
-        that is simply not true, so count them here.
+        that is simply not true, so count them here. A rule that was stopped is
+        in ``stopped_rules`` instead.
         """
         return {e.rule.name: e.failures[0] for e in self._compiled if e.failures[0]}
+
+    @property
+    def stopped_rules(self) -> dict[str, str]:
+        """Why each rule that ``rule_timeout`` ever stopped was stopped, by rule name.
+
+        It scores 0 on every record of the call it was stopped in, and later
+        calls try it again.
+        """
+        return dict(self._stopped)
 
 
 @dataclass(frozen=True, slots=True)

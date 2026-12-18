@@ -1,8 +1,10 @@
 Changelog
 =========
 
-Unreleased
-----------
+0.4.3
+-----
+The cost cap no longer stops runs early, and an error in one part of a run stops the rest.
+
 - ``max_cost_usd`` no longer refuses a pass of answers that fits under it while other calls are in flight. Before
   sending a pass, the run compared its estimate with the cap less what was spent and what calls in flight held, so a
   writing call holding its worst case could stop a GPTree fit, with "Nothing was sent", well under the cap. The pass

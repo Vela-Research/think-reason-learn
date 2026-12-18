@@ -11,8 +11,14 @@ import pytest
 from think_reason_learn import LLM
 from think_reason_learn.exceptions import BudgetExceededError, DataError, LLMError
 from think_reason_learn.llm import Price, Question, config_context
-from think_reason_learn.rrf import RRF
-from think_reason_learn.rrf._selection import question_stats, rank, tune_vote, vote_grid
+from think_reason_learn.rrf import RRF, Combiner
+from think_reason_learn.rrf._selection import (
+    joint_weights,
+    question_stats,
+    rank,
+    tune_vote,
+    vote_grid,
+)
 from think_reason_learn.testing import (
     FakeLLM,
     GenerateRequest,
@@ -145,6 +151,71 @@ def test_screening_answers_fewer_questions(fakes: tuple[FakeLLM, FakeLLM]) -> No
             FOUNDERS, LABELS
         )
     assert screening.n_calls < full
+    assert len(model.questions_) == 1
+
+
+def test_joint_weights_judge_the_questions_as_a_set() -> None:
+    rng = np.random.default_rng(0)
+    y = rng.random(400) < 0.5
+    good, bad, noise = (
+        np.where(rng.random(400) < 0.8, y, ~y).astype(float),
+        np.where(rng.random(400) < 0.7, ~y, y).astype(float),
+        (rng.random(400) < 0.5).astype(float),
+    )
+    missing = np.full(400, np.nan)
+    once, sign, random, never = joint_weights(
+        np.column_stack([good, bad, noise, missing]), y, keep=3
+    )
+    assert once > sign > random  # a YES against the positive class counts
+    assert never == 0
+    # A question asked three times gets three equal weights.
+    copies = joint_weights(np.column_stack([good, good, good, bad]), y, keep=4)
+    assert np.allclose(copies[:3], copies[0])
+    assert copies[3] > 0
+
+
+def test_joint_weights_loosen_until_enough_questions_count() -> None:
+    rng = np.random.default_rng(1)
+    y = rng.random(300) < 0.4
+    signal = [np.where(rng.random(300) < p, y, ~y).astype(float) for p in (0.9, 0.8)]
+    noise = [(rng.random(300) < 0.5).astype(float) for _ in range(20)]
+    sizes = joint_weights(np.column_stack([*signal, *noise]), y, keep=2)
+    assert 2 <= np.count_nonzero(sizes) < sizes.size  # stopped before the weakest
+    assert set(np.argsort(-sizes)[:2].tolist()) == {0, 1}
+
+
+@pytest.mark.parametrize(
+    ("combiner", "together", "kept"),
+    [
+        ("elasticnet", True, "Is the founder a lawyer?"),
+        ("elasticnet", False, "Did the founder exit a company?"),
+        ("vote", True, "Did the founder exit a company?"),
+    ],
+)
+def test_only_screening_together_keeps_a_warning_sign(
+    fakes: tuple[FakeLLM, FakeLLM], *, combiner: Combiner, together: bool, kept: str
+) -> None:
+    labels = ["NO" if "lawyer" in founder else "YES" for founder in FOUNDERS]
+    model = rrf(
+        generator=None,
+        n_prompts=0,
+        expert_questions=(
+            "Did the founder exit a company?",
+            "Is the founder a lawyer?",
+        ),
+        combiner=combiner,
+        screening_size=40,
+        screened_questions=1,
+        screen_together=together,
+    ).fit(FOUNDERS, labels)
+    assert list(model.questions_["question"]) == [kept]
+
+
+def test_screening_samples_of_one_class_still_rank(
+    fakes: tuple[FakeLLM, FakeLLM],
+) -> None:
+    labels = ["YES"] * 3 + ["NO"] * (len(FOUNDERS) - 3)
+    model = rrf(screening_size=2, screened_questions=1).fit(FOUNDERS, labels)
     assert len(model.questions_) == 1
 
 

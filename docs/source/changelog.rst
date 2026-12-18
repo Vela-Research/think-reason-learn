@@ -14,6 +14,11 @@ Unreleased
   cap, sent its 200 rule-question calls after it raised. Those already sent are counted at their estimated cost
   (``cost_source="estimate"``). The cap's message now says "Nothing of this pass was sent", since another part may
   have sent some.
+- **RRF chooses its screened questions together.** With ``screening_size`` set, the elastic net now gets the
+  ``screened_questions`` with the largest weights in one elastic net on every question, its penalty loosened until
+  that many have a weight. Each was ranked alone by F-beta, which kept questions that repeat one another and passed
+  over warning signs. The number of model calls is the same. ``screen_together=False`` ranks them as before, and so
+  does ``combiner="vote"``. Nothing changes without ``screening_size``.
 
 0.4.2
 -----

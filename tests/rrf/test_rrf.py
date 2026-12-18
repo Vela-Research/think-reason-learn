@@ -164,14 +164,24 @@ def test_joint_weights_judge_the_questions_as_a_set() -> None:
     )
     missing = np.full(400, np.nan)
     once, sign, random, never = joint_weights(
-        np.column_stack([good, bad, noise, missing]), y
+        np.column_stack([good, bad, noise, missing]), y, keep=3
     )
     assert once > sign > random  # a YES against the positive class counts
     assert never == 0
-    # A question asked three times shares its weight, so a new one ranks above it.
-    copies = joint_weights(np.column_stack([good, good, good, bad]), y)
-    assert copies[3] > copies[0]
-    assert np.isclose(copies[0], copies[1])
+    # A question asked three times gets three equal weights.
+    copies = joint_weights(np.column_stack([good, good, good, bad]), y, keep=4)
+    assert np.allclose(copies[:3], copies[0])
+    assert copies[3] > 0
+
+
+def test_joint_weights_loosen_until_enough_questions_count() -> None:
+    rng = np.random.default_rng(1)
+    y = rng.random(300) < 0.4
+    signal = [np.where(rng.random(300) < p, y, ~y).astype(float) for p in (0.9, 0.8)]
+    noise = [(rng.random(300) < 0.5).astype(float) for _ in range(20)]
+    sizes = joint_weights(np.column_stack([*signal, *noise]), y, keep=2)
+    assert 2 <= np.count_nonzero(sizes) < sizes.size  # stopped before the weakest
+    assert set(np.argsort(-sizes)[:2].tolist()) == {0, 1}
 
 
 @pytest.mark.parametrize(

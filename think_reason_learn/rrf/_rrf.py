@@ -102,9 +102,10 @@ class RRF(BinaryTRLClassifier):
             ``screened_questions`` for the rest. ``None`` answers all.
         screened_questions: Questions kept after screening.
         screen_together: For the elastic net, the questions kept are those with
-            the largest weights in one logistic regression on every question,
-            which ignores ``beta``. ``False`` ranks each question alone by
-            F-beta, as the vote always does.
+            the largest weights in one elastic net on every question, its
+            penalty loosened until that many have a weight. This ignores
+            ``beta``. ``False`` ranks each question alone by F-beta, as the
+            vote always does.
         pos_label: The positive class.
         random_state: Seed for examples, splits and folds.
         verbose: Show progress when above 0.
@@ -352,7 +353,9 @@ class RRF(BinaryTRLClassifier):
         labels = positive[screen]
         together = self.screen_together and self.combiner != "vote"
         if together and labels.any() and not labels.all():
-            scores = joint_weights(screened, labels)
+            scores = joint_weights(
+                screened, labels, self.screened_questions, self.random_state
+            )
         else:
             _, _, scores = question_stats(as_yes(screened), labels, self.beta)
         best = np.argsort(-scores, kind="stable")[: self.screened_questions]

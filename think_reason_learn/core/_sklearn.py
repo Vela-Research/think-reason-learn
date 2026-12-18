@@ -109,6 +109,12 @@ def strength(c: float) -> Strength:
     return Strength(alpha=1 / c) if _ALPHA else Strength(C=c)
 
 
+def set_strength(model: LogisticRegression, c: float) -> LogisticRegression:
+    """``model`` with inverse strength ``c``, keeping its fit for a warm start."""
+    model.set_params(**strength(c))  # pyright: ignore[reportUnknownMemberType]  # partial annotation
+    return model
+
+
 def strengths(cs: int | list[float]) -> Strengths:
     """The argument that sets a search's grid: that many values, or these ``C``."""
     if not _ALPHA:

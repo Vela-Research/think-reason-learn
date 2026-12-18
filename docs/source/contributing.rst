@@ -3,6 +3,10 @@ Contributing
 
 Thank you for helping. Fork the repository, work on a branch, and open a pull request against ``main``.
 
+**Fixes** can go straight to a pull request. **Features and changes to how a model works** start as an issue: say
+what you want to add, why, and how you'd test that it helps, and wait for a maintainer to agree on the scope before
+you build it. That saves you from building more than we'd merge.
+
 Set up
 ------
 

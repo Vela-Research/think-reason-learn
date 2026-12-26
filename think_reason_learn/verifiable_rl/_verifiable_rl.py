@@ -31,7 +31,12 @@ from think_reason_learn.core._classifier import (
     forget_fitted,
     positive_index,
 )
-from think_reason_learn.core._combine import best_threshold
+from think_reason_learn.core._combine import (
+    THRESHOLD_METRICS,
+    ThresholdMetric,
+    best_threshold,
+    resampled_threshold,
+)
 from think_reason_learn.core._data import Classes, LabelInput, encode_labels
 from think_reason_learn.core._persistence import Persistable
 from think_reason_learn.core._sklearn import require_fitted
@@ -68,6 +73,22 @@ type SlotTexts = Mapping[str, Sequence[str]]
 class VerifiableRL(Persistable, ClassifierMixin, BaseEstimator):
     """A two-class classifier that learns which slots of information to reveal.
 
+    The decision threshold is tuned on the training samples, by default for
+    F0.5, which calls about as many samples positive as there are positives.
+    When to change it:
+
+    - A wrong positive and a missed one cost about the same, and under about
+      45% of samples are positive: ``beta=1`` (F1). With more positives, or a
+      weak model, F1 calls nearly every sample positive.
+    - Most positives must be found, or both classes matter equally:
+      ``threshold_metric="balanced_accuracy"``. Where positives are rare it
+      calls several samples positive for each real one.
+    - A few hundred training samples, or rare positives:
+      ``resample_threshold=True``, which makes the threshold steadier.
+
+    If ``predict`` calls under 1% or over 90% of the training samples positive,
+    the tuned threshold has given up on one class: try another of these.
+
     Args:
         slots: Each slot's name and number of feature columns, in column order.
         slot_costs: Cost of revealing each slot, subtracted from the reward.
@@ -101,9 +122,17 @@ class VerifiableRL(Persistable, ClassifierMixin, BaseEstimator):
             dozen samples, a learning rate of about 1e-2.
         uncertain_delta: Gap between the top two actions that asks the supervisor.
         llm_bias: Probability added to the supervisor's pick, as in 0.2.
-        threshold: Positive probability for a positive prediction: 0.2's 0.3.
-            ``None`` tunes it for F-beta on the training samples.
-        beta: F-beta for the tuned threshold.
+        threshold: Positive probability for a positive prediction. ``None``, the
+            default, tunes it for ``threshold_metric`` on the training samples;
+            a number fixes it (0.2 used 0.3).
+        beta: F-beta for the tuned threshold: 0.5 favours precision, 1 weighs
+            precision and recall equally.
+        threshold_metric: What the tuned threshold is chosen for: ``"f_beta"``,
+            or ``"balanced_accuracy"`` (the mean of recall and specificity),
+            which does not use ``beta``.
+        resample_threshold: Tune the threshold over 60 bootstrap resamples of
+            the training samples: the one that calls positive the share of
+            samples their best thresholds call on average.
         pos_label: The positive class; by default the second sorted label.
         device: Torch device.
         random_state: Seed for the networks, exploration and rollouts.
@@ -151,8 +180,10 @@ class VerifiableRL(Persistable, ClassifierMixin, BaseEstimator):
         pretrain_batch: int = 16,
         uncertain_delta: float = 0.01,
         llm_bias: float = 0.05,
-        threshold: float | None = 0.3,
+        threshold: float | None = None,
         beta: float = 0.5,
+        threshold_metric: ThresholdMetric = "f_beta",
+        resample_threshold: bool = False,
         pos_label: str | int | None = None,
         device: str = "cpu",
         random_state: int | None = 42,
@@ -198,10 +229,13 @@ class VerifiableRL(Persistable, ClassifierMixin, BaseEstimator):
         self.llm_bias = llm_bias
         self.threshold = threshold
         self.beta = beta
+        self.threshold_metric = threshold_metric
+        self.resample_threshold = resample_threshold
         self.pos_label = pos_label
         self.device = device
         self.random_state = random_state
 
+    threshold_metric: ThresholdMetric
     classes_: Classes
     slot_names_: list[str]
     columns_: npt.NDArray[np.intp]
@@ -224,6 +258,11 @@ class VerifiableRL(Persistable, ClassifierMixin, BaseEstimator):
         """
         forget_fitted(self)
         try:
+            if self.threshold_metric not in THRESHOLD_METRICS:
+                raise ValueError(
+                    f"threshold_metric must be one of {THRESHOLD_METRICS}, "
+                    f"got {self.threshold_metric!r}."
+                )
             features = self._layout(X, fitting=True)
             classes, codes = encode_labels(y)
             if len(classes) != 2 or len(codes) != len(features):
@@ -260,7 +299,14 @@ class VerifiableRL(Persistable, ClassifierMixin, BaseEstimator):
             self.threshold_ = self.threshold
             return
         proba = self._final_proba(features, slot_texts, session)
-        self.threshold_ = best_threshold(proba, positive == 1, self.beta)
+        if self.resample_threshold:
+            self.threshold_ = resampled_threshold(
+                proba, positive == 1, self.beta, self.threshold_metric, rng
+            )
+        else:
+            self.threshold_ = best_threshold(
+                proba, positive == 1, self.beta, self.threshold_metric
+            )
 
     def predict_proba(
         self, X: SlotFeatures, *, slot_texts: SlotTexts | None = None

@@ -133,7 +133,7 @@ VerifiableRL
 ``profiles=``                                    ``slot_texts=`` (per slot, one text per sample)
 ``LLMActionSupervisor(...)``                     ``supervisor="provider:model"``
 ``clf_threshold``                                ``reward_threshold``
-``predict_threshold``                            ``threshold`` (0.3; ``None`` tunes it for F-beta)
+``predict_threshold``                            ``threshold`` (0.3 until 0.4.2; now tuned unless given)
 ``policy_replay_max``, ``clf_replay_max``        ``policy_replay``, ``clf_replay``
 ``predict_paths``                                ``decision_paths``
 ``pretrain_classifier``                          part of ``fit`` (``pretrain_epochs``)

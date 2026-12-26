@@ -1,11 +1,15 @@
-"""The shared combiner: F-beta thresholds and the logistic fit."""
+"""The shared combiner: tuned thresholds and the logistic fit."""
 
 from __future__ import annotations
 
 import numpy as np
 import pytest
 
-from think_reason_learn.core._combine import best_threshold, fit_logistic
+from think_reason_learn.core._combine import (
+    best_threshold,
+    fit_logistic,
+    resampled_threshold,
+)
 
 
 class TestCombine:
@@ -30,6 +34,47 @@ class TestCombine:
         # positive, no negative).
         threshold = best_threshold(scores, positive, 1.0)
         assert np.isclose(threshold, 0.15)  # midway between 0.1 and 0.2
+
+    def test_balanced_accuracy_weighs_the_classes_equally(self) -> None:
+        scores = np.arange(1, 10) / 10
+        positive = np.isin(np.arange(1, 10), [5, 9])
+        # A cut at 0.9 finds one positive of two and lets no negative in; a cut
+        # at 0.5 finds both and lets three of the seven negatives in.
+        precise = best_threshold(scores, positive, 0.5)
+        balanced = best_threshold(scores, positive, 0.5, "balanced_accuracy")
+        assert np.allclose([precise, balanced], [0.85, 0.45])
+
+    def test_a_resampled_threshold_calls_the_share_its_resamples_call(self) -> None:
+        scores = np.array([0.1, 0.12, 0.14, 0.16, 0.18, 0.2, 0.8, 0.85, 0.9, 0.95])
+        positive = scores > 0.5
+        # Every resample with both classes puts its threshold between 0.2 and
+        # 0.8, so each calls the four positives: 40% of the samples.
+        threshold = resampled_threshold(
+            scores, positive, 0.5, "f_beta", np.random.default_rng(0)
+        )
+        assert np.isclose(threshold, np.quantile(scores, 0.6))
+        assert ((scores >= threshold) == positive).all()
+
+    def test_a_resampled_threshold_repeats_with_its_seed(self) -> None:
+        rng = np.random.default_rng(0)
+        positive = rng.random(200) < 0.3
+        scores = np.clip(0.3 + 0.2 * positive + rng.normal(0, 0.15, 200), 0, 1)
+        first, again, other = (
+            resampled_threshold(
+                scores, positive, 0.5, "balanced_accuracy", np.random.default_rng(seed)
+            )
+            for seed in (1, 1, 2)
+        )
+        assert first == again != other
+        assert scores.min() <= first <= scores.max()
+
+    def test_resamples_with_one_class_are_skipped(self) -> None:
+        scores, positive = np.array([0.2, 0.4, 0.9]), np.array([False, False, True])
+        # About a third of the resamples of three samples hold no positive.
+        threshold = resampled_threshold(
+            scores, positive, 1.0, "f_beta", np.random.default_rng(0)
+        )
+        assert 0.4 < threshold <= 0.9
 
     def test_logistic_learns_a_separable_feature(self) -> None:
         rng = np.random.default_rng(0)

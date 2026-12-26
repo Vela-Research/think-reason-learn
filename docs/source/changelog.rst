@@ -14,6 +14,20 @@ Unreleased
   cap, sent its 200 rule-question calls after it raised. Those already sent are counted at their estimated cost
   (``cost_source="estimate"``). The cap's message now says "Nothing of this pass was sent", since another part may
   have sent some.
+- **Behaviour change:** ``VerifiableRL`` now tunes its decision threshold by default: ``threshold=None`` instead of
+  ``threshold=0.3``, so a model fitted without ``threshold`` predicts differently. Compared over 169 fits on 17
+  datasets, from 2% to 96% positive, 0.3 called no sample positive in 31 fits and every sample in 15. The default
+  threshold is tuned for F0.5 on the training samples and calls about as many samples positive as there are
+  positives. Pass ``threshold=0.3`` for the predictions of 0.4.2; a model saved by an earlier version keeps its
+  threshold. Tuning adds one prediction pass over the training samples to ``fit``, which asks the ``supervisor``
+  where one is set.
+- ``VerifiableRL(threshold_metric="balanced_accuracy")`` tunes the threshold for balanced accuracy instead of F-beta,
+  for when most positives must be found or both classes matter equally. With rare positives it calls several samples
+  positive for each real one.
+- ``VerifiableRL(resample_threshold=True)`` tunes the threshold over 60 bootstrap resamples of the training samples.
+  In the same fits the share of samples called positive varied 20% to 40% less between seeds, and scores rose by
+  about 0.002 (0.006 to 0.010 when the threshold was chosen on 150 samples). It is off by default. The class's docs
+  say when to use each setting.
 
 0.4.2
 -----

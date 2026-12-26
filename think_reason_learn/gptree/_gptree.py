@@ -6,9 +6,12 @@ LLM-powered Decision Trees" (2024), https://arxiv.org/abs/2411.08257.
 At each node the generator writes candidate questions from class-balanced
 examples, the path so far and insights about each class; the answerer answers
 them for the node's samples; and the question that most decreases impurity
-splits the node. Nodes of one level grow concurrently. As in 0.2 the tree grows
-until its leaves are pure and each leaf predicts its most common class; the
-paper's tree is ``max_depth=18, min_samples_leaf=0.005, max_choices=2, beta=0.5``.
+splits the node. Nodes of one level grow concurrently. The tree grows on four
+fifths of the training samples to depth 7 at most, keeps the depth that ranks
+the held-out fifth best, and recounts its leaves on every sample. A sample's
+class probabilities are the leaves' class shares weighted by its probability of
+reaching each leaf. The paper's tree is ``max_depth=18, min_samples_leaf=0.005,
+max_choices=2, beta=0.5, routing="path", validation_fraction=None``.
 """
 
 from __future__ import annotations
@@ -18,7 +21,7 @@ import logging
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Final
+from typing import Final, Literal
 
 import graphviz
 import numpy as np
@@ -78,6 +81,9 @@ from ._tree import Node, Tree
 
 logger = logging.getLogger(__name__)
 
+type Routing = Literal["path", "soft"]
+ROUTINGS: Final[tuple[Routing, ...]] = ("path", "soft")
+
 _MAX_INSIGHT_BATCHES: Final = 4
 """Insight batches per class.
 
@@ -99,7 +105,9 @@ class GPTree(TRLClassifier):
             during ``fit`` when not given; see ``write_instructions``.
         expert_advice: Guidance added to every question-writing prompt.
         criterion: Impurity to minimise: ``"gini"`` or ``"entropy"``.
-        max_depth: Deepest level; ``None`` (0.2's) for no limit. The paper uses 18.
+        max_depth: Deepest level, 7 by default; ``None`` (0.2's) for no limit.
+            The paper uses 18. Each level can double the questions
+            ``routing="soft"`` asks.
         min_samples_split: Fewest samples a node needs to split (int), or that
             fraction of the training samples (float).
         min_samples_leaf: Fewest samples in each child (int), or that fraction
@@ -120,7 +128,26 @@ class GPTree(TRLClassifier):
         beta: ``None`` (0.2's): each leaf predicts its most likely class. A
             number, for two classes: leaves are called positive above the
             share of positives that maximises F-beta on the training samples,
-            as the paper does with 0.5.
+            as the paper does with 0.5. The share is chosen among the training
+            samples' ``routing`` scores when samples are held out, otherwise
+            among the leaves' shares.
+        routing: How a sample is scored. ``"soft"`` (the default): its class
+            probabilities are every leaf's class shares, weighted by its
+            probability of reaching the leaf from the answerer's probabilities,
+            so it answers every question of the tree, many in one call with a
+            decision model such as Jev. ``"path"`` (0.2's): it follows the one
+            path its answers choose, one question per level. An answerer that
+            gives only yes or no scores as ``"path"`` does, with more questions.
+            ``apply`` always follows one path.
+        validation_fraction: Share of each class's training samples held out
+            to pick the depth, 0.2 by default. The tree grows on the rest and
+            keeps the depth that ranks the held-out samples best (AUC), the
+            shallowest of equals; every node's class counts are then recounted
+            on all samples, which answer every question of the tree once more
+            (``n_samples`` still counts those it grew on). ``None`` (0.2's)
+            grows on every sample and keeps the grown depth. Skipped, with a
+            warning, when a class would have fewer than two samples on either
+            side.
         random_state: Seed for the examples shown.
         verbose: Show progress when above 0.
     """
@@ -136,7 +163,7 @@ class GPTree(TRLClassifier):
         instructions: str | None = None,
         expert_advice: str | None = None,
         criterion: Criterion = "gini",
-        max_depth: int | None = None,
+        max_depth: int | None = 7,
         min_samples_split: int | float = 2,
         min_samples_leaf: int | float = 1,
         min_impurity_decrease: float = 0.0,
@@ -150,6 +177,8 @@ class GPTree(TRLClassifier):
         insight_batch_size: int = 250,
         pos_label: str | int | None = None,
         beta: float | None = None,
+        routing: Routing = "soft",
+        validation_fraction: float | None = 0.2,
         random_state: int | None = 42,
         verbose: int = 0,
     ) -> None:
@@ -175,6 +204,8 @@ class GPTree(TRLClassifier):
         self.insight_batch_size = insight_batch_size
         self.pos_label = pos_label
         self.beta = beta
+        self.routing = routing
+        self.validation_fraction = validation_fraction
         self.random_state = random_state
         self.verbose = verbose
 
@@ -208,13 +239,16 @@ class GPTree(TRLClassifier):
             self._models("generator", "generate"),
             self._models("answerer", "answer"),
         )
-        grower = _Grower.start(self, texts, y, session, roles)
+        grow, held = _holdout(y, self.validation_fraction, self.random_state)
+        grower = _Grower.start(self, take(texts, grow), y[grow], session, roles)
         self.instructions_, self.insights_ = await together(
             self._instructions(session, grower.writer),
             grower.insights() if self.insights else _nothing(),
         )
         self.tree_ = await grower.grow()
         self.threshold_ = grower.threshold()
+        if len(held):
+            await self._pick_depth(texts, y, held, session)
 
     def _fit_plan(
         self, texts: list[str], y: Labels, classes: Classes
@@ -253,14 +287,23 @@ class GPTree(TRLClassifier):
             if self.max_depth is None and self.max_leaf_nodes is None
             else self._most_levels(n, smallest, min_leaf)
         )
-        return [*planned, estimate_answers(answerer, texts, questions, times=levels)]
+        planned.append(estimate_answers(answerer, texts, questions, times=levels))
+        if self.validation_fraction is not None:  # every question of the tree, once
+            planned.append(estimate_answers(answerer, texts, [QUESTION_TOKENS] * nodes))
+        return planned
 
     def _predict_plan(self, texts: list[str]) -> list[UsageRecord]:
-        """One question per level along each path, as often as in training."""
+        """One question per level along each path, as often as in training.
+
+        With ``routing="soft"``, every question of the tree about every sample.
+        """
         nodes = self.tree_.nodes
         asked = [node.question.text for node in nodes if node.question is not None]
         if not asked:
             return []
+        if self.routing == "soft":
+            answerer = self._models("answerer", "answer")
+            return [estimate_answers(answerer, texts, asked)]
         visits = sum(n.n_samples for n in nodes if not n.is_leaf) / nodes[0].n_samples
         question = round(sum(map(text_tokens, asked)) / len(asked))
         answerer = self._models("answerer", "answer")
@@ -310,6 +353,16 @@ class GPTree(TRLClassifier):
             raise ValueError(
                 f"criterion must be one of {CRITERIA}, got {self.criterion!r}."
             )
+        fraction = self.validation_fraction
+        if fraction is not None and not 0 < fraction < 1:
+            raise ValueError(
+                "validation_fraction must be between 0 and 1, or None, "
+                f"got {fraction!r}."
+            )
+        if self.routing not in ROUTINGS:
+            raise ValueError(
+                f"routing must be one of {ROUTINGS}, got {self.routing!r}."
+            )
 
     def _decide(self, proba: Proba) -> Labels:
         if self.threshold_ is None:
@@ -318,8 +371,114 @@ class GPTree(TRLClassifier):
         return binary_decision(proba, pos, self.threshold_)
 
     async def _apredict_proba(self, texts: list[str], session: LLMSession) -> Proba:
+        if self.routing == "soft":
+            return await self._soft_proba(texts, session)
         leaves = await self._route(texts, session)
         return np.stack([self.tree_.proba(int(leaf)) for leaf in leaves])
+
+    async def _soft_proba(self, texts: list[str], session: LLMSession) -> Proba:
+        """Every leaf's class shares, weighted by the probability of reaching it.
+
+        Each sample answers every question of the tree once.
+        """
+        answers: Sequence[Mapping[str, Answer | None]]
+        try:
+            answers = await self._tree_answers(texts, session)
+        except NoOutputError:
+            logger.warning("No answers to the tree; following its largest branches.")
+            answers = [{} for _ in texts]
+        reach = self._reach(answers)
+        leaves = [n.id for n in self.tree_.nodes if n.is_leaf]
+        return reach[:, leaves] @ np.stack([self.tree_.proba(k) for k in leaves])
+
+    async def _tree_answers(
+        self, texts: list[str], session: LLMSession
+    ) -> Sequence[Mapping[str, Answer | None]]:
+        """Each sample's answers to every question of the tree, keyed ``n<node id>``."""
+        asked = {f"n{n.id}": n.question for n in self.tree_.nodes if n.question}
+        if not asked:
+            return [{} for _ in texts]
+        return await session.answer(
+            self._models("answerer", "answer"), texts, asked, role="answerer"
+        )
+
+    def _reach(
+        self, answers: Sequence[Mapping[str, Answer | None]]
+    ) -> npt.NDArray[np.float64]:
+        """Each sample's probability of reaching each node, by ``routing``."""
+        nodes = self.tree_.nodes
+        reach = np.zeros((len(answers), len(nodes)))
+        reach[:, 0] = 1.0
+        soft = self.routing == "soft"
+        for node in nodes:  # a parent comes before its children
+            if node.question is None or node.default is None:
+                continue
+            for i, given in enumerate(answers):
+                if reach[i, node.id] > 0:
+                    answer = given.get(f"n{node.id}")
+                    for child, share in _branch_shares(node, answer, soft=soft):
+                        reach[i, child] += reach[i, node.id] * share
+        return reach
+
+    async def _pick_depth(
+        self,
+        texts: list[str],
+        y: Labels,
+        held: npt.NDArray[np.intp],
+        session: LLMSession,
+    ) -> None:
+        """Keep the depth that ranks the held-out samples best; recount every node.
+
+        The held-out samples are scored with the class counts of the samples the
+        tree grew on; every node is then recounted on all samples. A sample with
+        an answer missing counts in neither, and a node no sample reaches keeps
+        the counts it grew with.
+        """
+        try:
+            answers = await self._tree_answers(texts, session)
+        except NoOutputError:
+            logger.warning("No answers to the tree; it keeps its grown depth.")
+            return
+        nodes = self.tree_.nodes
+        n_asked = sum(1 for n in nodes if n.question)
+        answered = np.array([sum(a is not None for a in g.values()) for g in answers])
+        complete = answered == n_asked
+        held = held[complete[held]]
+        if len(np.unique(y[held])) < len(self.classes_):
+            logger.warning(
+                "Too few held-out samples have every answer; the tree keeps its "
+                "grown depth."
+            )
+            return
+        reach = self._reach(answers)
+        shares = np.stack([self.tree_.proba(n.id) for n in nodes])
+
+        def ends(depth: int) -> list[int]:
+            """The leaves of the tree cut at ``depth``."""
+            return [
+                n.id
+                for n in nodes
+                if n.depth == depth or (n.is_leaf and n.depth < depth)
+            ]
+
+        def held_auc(depth: int) -> float:
+            kept = ends(depth)
+            return _auc(y[held], reach[held][:, kept] @ shares[kept])
+
+        deepest = max(n.depth for n in nodes)
+        best = max(range(1, deepest + 1), key=lambda d: (held_auc(d), -d), default=0)
+        weights = _sample_weights(y, self.classes_, self.class_weight) * complete
+        counts = np.eye(len(self.classes_))[y] * weights[:, None]
+        for node in nodes:
+            if (recount := reach[:, node.id] @ counts).sum() > 0:
+                node.value = tuple(float(v) for v in recount)
+        kept = ends(best)
+        proba = reach[np.ix_(complete, kept)] @ np.stack(
+            [self.tree_.proba(k) for k in kept]
+        )
+        self.threshold_ = _threshold(self, y[complete], proba)
+        while cut := [n for n in self.tree_.nodes if n.question and n.depth >= best]:
+            self.tree_.prune(cut[0].id)
 
     async def _route(
         self, texts: list[str], session: LLMSession
@@ -686,18 +845,9 @@ class _Grower:
         return children
 
     def threshold(self) -> float | None:
-        """With ``beta``, for two classes, the leaf share that maximises F-beta.
-
-        ``None`` (each leaf predicts its most likely class) without ``beta``, or
-        when every sample is in leaves of one share, e.g. a tree that never split.
-        """
-        if (beta := self.model.beta) is None or len(self.model.classes_) != 2:
-            return None
-        pos = positive_index(self.model.classes_, self.model.pos_label)
-        shares = np.array([self.tree.proba(int(leaf))[pos] for leaf in self.leaf_of])
-        if len(np.unique(shares)) < 2:
-            return None
-        return best_threshold(shares, self.y == pos, beta)
+        """With ``beta``, for two classes, the leaf share that maximises F-beta."""
+        leaves = [self.tree.proba(int(leaf)) for leaf in self.leaf_of]
+        return _threshold(self.model, self.y, np.stack(leaves))
 
     def _value(self, idx: npt.NDArray[np.intp]) -> tuple[float, ...]:
         counts = np.bincount(
@@ -745,6 +895,88 @@ def _sample_weights(
         counts = np.bincount(y, minlength=len(classes))
         return (len(y) / (len(classes) * np.maximum(counts, 1)))[y]
     return by_class(classes, class_weight, default=1.0, name="class_weight")[y]
+
+
+def _branch_shares(
+    node: Node, answer: Answer | None, *, soft: bool
+) -> list[tuple[int, float]]:
+    """How a sample at ``node`` divides between its children.
+
+    Soft: by the answer's probability of each branch; any probability on a label
+    without a branch, and the whole of an unanswered sample, go the default way.
+    Otherwise all of it follows the answer's label, as ``"path"`` routing does.
+    """
+    default = node.children[node.default or ""]
+    if answer is None:
+        return [(default, 1.0)]
+    if not soft:
+        return [(node.children.get(answer.label, default), 1.0)]
+    shares = {
+        child: max(0.0, answer.probability(label))
+        for label, child in node.children.items()
+    }
+    total = sum(shares.values())
+    if total > 1.0:
+        return [(child, share / total) for child, share in shares.items()]
+    shares[default] += 1.0 - total
+    return list(shares.items())
+
+
+def _threshold(model: GPTree, y: Labels, proba: Proba) -> float | None:
+    """With ``beta``, for two classes, the score that maximises F-beta on ``y``.
+
+    ``None`` (each leaf predicts its most likely class) without ``beta``, or when
+    every sample gets one score, e.g. from a tree that never split.
+    """
+    if model.beta is None or len(model.classes_) != 2:
+        return None
+    pos = positive_index(model.classes_, model.pos_label)
+    if len(np.unique(proba[:, pos])) < 2:
+        return None
+    return best_threshold(proba[:, pos], y == pos, model.beta)
+
+
+def _holdout(
+    y: Labels, fraction: float | None, seed: int | None
+) -> tuple[npt.NDArray[np.intp], npt.NDArray[np.intp]]:
+    """The samples to grow on and those held out, ``fraction`` of each class.
+
+    None held out without a fraction, or when a class would have fewer than two
+    samples on either side.
+    """
+    everything = np.arange(len(y))
+    if fraction is None:
+        return everything, everything[:0]
+    rng = np.random.default_rng(np.random.SeedSequence(seed, spawn_key=(2,)))
+    held: list[int] = []
+    for c in np.unique(y):
+        members = rng.permutation(np.flatnonzero(y == c))
+        k = round(fraction * len(members))
+        if k < 2 or len(members) - k < 2:
+            logger.warning(
+                f"Too few samples of a class to hold {fraction:.0%} out; the tree "
+                "grows on every sample and keeps its grown depth."
+            )
+            return everything, everything[:0]
+        held.extend(members[:k].tolist())
+    out = np.sort(np.asarray(held, dtype=np.intp))
+    return np.setdiff1d(everything, out), out
+
+
+def _auc(y: Labels, proba: Proba) -> float:
+    """AUC of the class probabilities, one class against the rest and averaged."""
+
+    def one(hit: npt.NDArray[np.bool_], score: npt.NDArray[np.float64]) -> float:
+        _, inverse, counts = np.unique(score, return_inverse=True, return_counts=True)
+        ranks = (np.cumsum(counts) - (counts - 1) / 2)[inverse]  # ties share a rank
+        n_hit = int(hit.sum())
+        return float(
+            (ranks[hit].sum() - n_hit * (n_hit + 1) / 2) / (n_hit * (len(hit) - n_hit))
+        )
+
+    if proba.shape[1] == 2:
+        return one(y == 1, proba[:, 1])
+    return float(np.mean([one(y == c, proba[:, c]) for c in range(proba.shape[1])]))
 
 
 def _label(answer: Answer | None) -> str | None:

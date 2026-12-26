@@ -2,16 +2,24 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from functools import partial
 
 import numpy as np
+import numpy.typing as npt
 import pytest
 
-from think_reason_learn.exceptions import LLMError
+from think_reason_learn.exceptions import LLMError, NoOutputError
 from think_reason_learn.gptree import GPTree
-from think_reason_learn.gptree._gptree import _sample_weights
+from think_reason_learn.gptree._gptree import _auc, _sample_weights
 from think_reason_learn.gptree._split import Split, best_split, impurity
-from think_reason_learn.llm import ChoiceQuestion, Question, config_context
+from think_reason_learn.llm import (
+    Answer,
+    ChoiceQuestion,
+    LLMSession,
+    Question,
+    config_context,
+)
 from think_reason_learn.testing import (
     FakeLLM,
     GenerateRequest,
@@ -79,9 +87,10 @@ def test_splits_on_the_question_that_separates_the_classes(
     assert model.tree_.to_frame(list(model.classes_)).loc[0, "n_samples"] == 8
 
 
-def test_the_defaults_are_0_2s() -> None:
+def test_the_defaults() -> None:
     model = GPTree()
-    assert (model.max_depth, model.min_samples_leaf, model.max_choices) == (None, 1, 3)
+    assert (model.max_depth, model.min_samples_leaf, model.max_choices) == (7, 1, 3)
+    assert (model.routing, model.validation_fraction) == ("soft", 0.2)
     assert (model.beta, model.random_state) == (None, 42)
     assert model.insights and model.answerer == "jev"
 
@@ -421,3 +430,234 @@ def test_node_examples_do_not_depend_on_other_draws() -> None:
         return prompts[0].split("Examples at this node")[1]
 
     assert root_examples(insights=False) == root_examples(insights=True)
+
+
+def test_soft_routing_with_certain_answers_gives_the_paths_scores(
+    fakes: tuple[FakeLLM, FakeLLM],
+) -> None:
+    model = tree(max_depth=3, routing="path").fit(FOUNDERS, LABELS)
+    path = model.predict_proba(["an engineer in Berlin", "a poet", "a lawyer"])
+    model.routing = "soft"
+    soft = model.predict_proba(["an engineer in Berlin", "a poet", "a lawyer"])
+    assert np.allclose(path, soft)
+
+
+def test_soft_routing_weights_each_leaf_by_the_probability_of_reaching_it() -> None:
+    def judge(sample: str, question: Question) -> float:
+        if sample == "a probe":
+            return 0.3
+        hit = (
+            "engineer" in sample if "engineer" in question.text else "lawyer" in sample
+        )
+        return 0.9 if hit else 0.1
+
+    with fake_llms(
+        writer=FakeLLM(generate=write), judge=FakeLLM(answer=judge, kind="decision")
+    ):
+        model = tree(max_depth=1, routing="path").fit(FOUNDERS, LABELS)
+        root = model.tree_.nodes[0]
+        yes, no = (model.tree_.proba(root.children[b]) for b in ("YES", "NO"))
+        path = model.predict_proba(["a probe"])[0]
+        model.routing = "soft"
+        soft = model.predict_proba(["a probe"])[0]
+    assert np.allclose(path, no)  # a probability of .3 follows the NO branch
+    assert np.allclose(soft, 0.3 * yes + 0.7 * no)
+
+
+def test_soft_routing_asks_a_decision_model_every_question_in_one_call() -> None:
+    both = [
+        "hit" if "engineer" in f or "lawyer" in f else "miss" for f in FOUNDERS
+    ]  # needs both questions
+    judge = FakeLLM(answer=lambda s, q: float(answer(s, q) == "YES"), kind="decision")
+    with fake_llms(writer=FakeLLM(generate=write), judge=judge):
+        model = tree(max_depth=3, routing="soft").fit(FOUNDERS, both)
+        asked = {n.question.text for n in model.tree_.nodes if n.question is not None}
+        before = len(judge.calls)
+        model.predict_proba(["a poet", "a sculptor"])
+    new = judge.calls[before:]
+    assert len(asked) > 1 and len(new) == 2
+    assert all(set(c.questions) == asked for c in new)
+
+
+def test_soft_routing_sends_an_unanswered_sample_the_default_way() -> None:
+    def judge(sample: str, question: Question) -> str | None:
+        return None if sample == "a probe" else answer(sample, question)
+
+    with fake_llms(writer=FakeLLM(generate=write), judge=FakeLLM(answer=judge)):
+        model = tree(max_depth=1, routing="soft").fit(FOUNDERS, LABELS)
+        root = model.tree_.nodes[0]
+        default = model.tree_.proba(root.children[root.default or ""])
+        assert np.allclose(model.predict_proba(["a probe"])[0], default)
+
+
+def test_an_unknown_routing_fails_before_any_call(
+    fakes: tuple[FakeLLM, FakeLLM],
+) -> None:
+    writer, judge = fakes
+    model = tree(routing="leaves")  # pyright: ignore[reportArgumentType]  # unknown on purpose
+    with pytest.raises(
+        ValueError, match=r"routing must be one of \('path', 'soft'\), got 'leaves'\."
+    ):
+        model.fit(FOUNDERS, LABELS)
+    assert writer.n_calls == judge.n_calls == 0
+
+
+NUMBERED = [f"engineer {i}" for i in range(12)] + [f"chef {i}" for i in range(12)]
+# Of the engineers grown on (0 to 7) the even ones hit; of those held out (8 to 11) the
+# odd ones do, so a split on parity fits the growing samples and fails the held-out.
+PARITY = ["hit" if i < 12 and (i % 2 == 0) == (i < 8) else "miss" for i in range(24)]
+HELD = np.array([8, 9, 10, 11, 20, 21, 22, 23], dtype=np.intp)
+
+
+def write_parity(request: GenerateRequest) -> str | dict[str, object]:
+    if request.schema is not None:
+        return {
+            "questions": [
+                {"text": "Is the founder an engineer?"},
+                {"text": "Is the number odd?"},
+            ]
+        }
+    return "Engineers tend to do well."
+
+
+def answer_parity(sample: str, question: Question) -> str:
+    if "engineer" in question.text:
+        return "YES" if "engineer" in sample else "NO"
+    return "YES" if int(sample.split()[-1]) % 2 else "NO"
+
+
+@pytest.fixture
+def parity_split(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hold out ``HELD`` whenever GPTree holds samples out."""
+    from think_reason_learn.gptree import _gptree
+
+    grow = np.array([i for i in range(24) if i not in HELD], dtype=np.intp)
+    real = _gptree._holdout
+
+    def holdout(
+        y: npt.NDArray[np.intp], fraction: float | None, seed: int | None
+    ) -> tuple[npt.NDArray[np.intp], npt.NDArray[np.intp]]:
+        return (grow, HELD) if fraction else real(y, fraction, seed)
+
+    monkeypatch.setattr(_gptree, "_holdout", holdout)
+
+
+@pytest.mark.usefixtures("parity_split")
+def test_held_out_samples_pick_the_depth_and_all_samples_are_recounted() -> None:
+    with fake_llms(
+        writer=FakeLLM(generate=write_parity), judge=FakeLLM(answer=answer_parity)
+    ):
+        picked = tree(max_depth=3).fit(NUMBERED, PARITY)
+        grown = tree(max_depth=3, validation_fraction=None).fit(NUMBERED, PARITY)
+    assert max(n.depth for n in grown.tree_.nodes) == 2  # parity splits the engineers
+    assert max(n.depth for n in picked.tree_.nodes) == 1  # and fails the held-out ones
+    assert picked.tree_.nodes[0].n_samples == 16  # grown on 16 of 24
+    assert np.isclose(sum(picked.tree_.nodes[0].value), 24)  # recounted on all 24
+    leaves = [sum(n.value) for n in picked.tree_.nodes if n.is_leaf]
+    assert np.isclose(sum(leaves), 24)
+
+
+def test_too_few_samples_to_hold_out_grow_on_every_sample(
+    fakes: tuple[FakeLLM, FakeLLM], caplog: pytest.LogCaptureFixture
+) -> None:
+    model = tree().fit(FOUNDERS, LABELS)  # a fifth of 4 samples a class is under 2
+    assert model.tree_.nodes[0].n_samples == 8
+    assert "Too few samples of a class" in caplog.text
+
+
+def test_a_bad_validation_fraction_fails_before_any_call(
+    fakes: tuple[FakeLLM, FakeLLM],
+) -> None:
+    writer, judge = fakes
+    for fraction in (0.0, 1.0, 1.5):
+        with pytest.raises(
+            ValueError, match="validation_fraction must be between 0 and 1"
+        ):
+            tree(validation_fraction=fraction).fit(FOUNDERS, LABELS)
+    assert writer.n_calls == judge.n_calls == 0
+
+
+@pytest.mark.usefixtures("parity_split")
+def test_no_answers_to_the_tree_keep_its_grown_depth(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def refuse(*_: object) -> object:
+        raise NoOutputError("no model answered")
+
+    monkeypatch.setattr(GPTree, "_tree_answers", refuse)
+    with fake_llms(
+        writer=FakeLLM(generate=write_parity), judge=FakeLLM(answer=answer_parity)
+    ):
+        model = tree(max_depth=3).fit(NUMBERED, PARITY)
+    assert max(n.depth for n in model.tree_.nodes) == 2  # parity is not cut
+    assert "No answers to the tree; it keeps its grown depth." in caplog.text
+
+
+type TreeAnswers = Sequence[Mapping[str, Answer | None]]
+
+
+@pytest.mark.usefixtures("parity_split")
+def test_a_sample_missing_an_answer_counts_for_nothing_in_the_recount(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real = GPTree._tree_answers
+
+    async def first_unanswered(
+        self: GPTree, texts: list[str], session: LLMSession
+    ) -> TreeAnswers:
+        answers = list(await real(self, texts, session))
+        answers[0] = dict.fromkeys(answers[0])  # sample 0 (grown on) got no answer
+        return answers
+
+    monkeypatch.setattr(GPTree, "_tree_answers", first_unanswered)
+    with fake_llms(
+        writer=FakeLLM(generate=write_parity), judge=FakeLLM(answer=answer_parity)
+    ):
+        model = tree(max_depth=3).fit(NUMBERED, PARITY)
+    assert np.isclose(sum(model.tree_.nodes[0].value), 23)
+
+
+@pytest.mark.usefixtures("parity_split")
+def test_a_node_no_sample_reaches_keeps_the_counts_it_grew_with(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real = GPTree._tree_answers
+
+    async def all_no_at_the_root(
+        self: GPTree, texts: list[str], session: LLMSession
+    ) -> TreeAnswers:
+        answers = await real(self, texts, session)
+        no = next(a for g in answers if (a := g["n0"]) is not None and a.label == "NO")
+        return [{**g, "n0": no} for g in answers]
+
+    monkeypatch.setattr(GPTree, "_tree_answers", all_no_at_the_root)
+    with fake_llms(
+        writer=FakeLLM(generate=write_parity), judge=FakeLLM(answer=answer_parity)
+    ):
+        model = tree(max_depth=3, routing="path").fit(NUMBERED, PARITY)
+    assert all(sum(n.value) > 0 for n in model.tree_.nodes if n.is_leaf)
+
+
+def test_estimate_cost_counts_the_held_out_pass(fakes: tuple[FakeLLM, FakeLLM]) -> None:
+    def answer_calls(fraction: float | None) -> int:
+        planned = tree(validation_fraction=fraction).estimate_cost(NUMBERED, PARITY)
+        return sum(r.calls for r in planned if r.role == "answerer")
+
+    assert answer_calls(0.2) > answer_calls(None)
+
+
+def test_auc_counts_ranked_pairs_with_ties_as_half() -> None:
+    def pairs(hit: npt.NDArray[np.bool_], score: npt.NDArray[np.float64]) -> float:
+        diff = np.subtract.outer(score[hit], score[~hit])
+        return float(((diff > 0).sum() + 0.5 * (diff == 0).sum()) / diff.size)
+
+    rng = np.random.default_rng(0)
+    y = rng.integers(0, 3, 60)
+    counts = rng.integers(1, 4, (60, 3)).astype(float)  # small counts, so scores tie
+    proba = counts / counts.sum(1, keepdims=True)
+    binary = np.c_[1 - proba[:, 1], proba[:, 1]]
+    assert np.isclose(
+        _auc((y == 1).astype(np.intp), binary), pairs(y == 1, proba[:, 1])
+    )
+    each = [pairs(y == c, proba[:, c]) for c in range(3)]
+    assert np.isclose(_auc(y, proba), np.mean(each))

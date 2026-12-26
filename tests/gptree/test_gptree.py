@@ -89,7 +89,7 @@ def test_splits_on_the_question_that_separates_the_classes(
 
 def test_the_defaults() -> None:
     model = GPTree()
-    assert (model.max_depth, model.min_samples_leaf, model.max_choices) == (None, 1, 3)
+    assert (model.max_depth, model.min_samples_leaf, model.max_choices) == (7, 1, 3)
     assert (model.routing, model.validation_fraction) == ("soft", 0.2)
     assert (model.beta, model.random_state) == (None, 42)
     assert model.insights and model.answerer == "jev"

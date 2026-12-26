@@ -7,11 +7,11 @@ At each node the generator writes candidate questions from class-balanced
 examples, the path so far and insights about each class; the answerer answers
 them for the node's samples; and the question that most decreases impurity
 splits the node. Nodes of one level grow concurrently. The tree grows on four
-fifths of the training samples, keeps the depth that ranks the held-out fifth
-best, and recounts its leaves on every sample. A sample's class probabilities
-are the leaves' class shares weighted by its probability of reaching each leaf.
-The paper's tree is ``max_depth=18, min_samples_leaf=0.005, max_choices=2,
-beta=0.5, routing="path", validation_fraction=None``.
+fifths of the training samples to depth 7 at most, keeps the depth that ranks
+the held-out fifth best, and recounts its leaves on every sample. A sample's
+class probabilities are the leaves' class shares weighted by its probability of
+reaching each leaf. The paper's tree is ``max_depth=18, min_samples_leaf=0.005,
+max_choices=2, beta=0.5, routing="path", validation_fraction=None``.
 """
 
 from __future__ import annotations
@@ -105,7 +105,9 @@ class GPTree(TRLClassifier):
             during ``fit`` when not given; see ``write_instructions``.
         expert_advice: Guidance added to every question-writing prompt.
         criterion: Impurity to minimise: ``"gini"`` or ``"entropy"``.
-        max_depth: Deepest level; ``None`` (0.2's) for no limit. The paper uses 18.
+        max_depth: Deepest level, 7 by default; ``None`` (0.2's) for no limit.
+            The paper uses 18. Each level can double the questions
+            ``routing="soft"`` asks.
         min_samples_split: Fewest samples a node needs to split (int), or that
             fraction of the training samples (float).
         min_samples_leaf: Fewest samples in each child (int), or that fraction
@@ -161,7 +163,7 @@ class GPTree(TRLClassifier):
         instructions: str | None = None,
         expert_advice: str | None = None,
         criterion: Criterion = "gini",
-        max_depth: int | None = None,
+        max_depth: int | None = 7,
         min_samples_split: int | float = 2,
         min_samples_leaf: int | float = 1,
         min_impurity_decrease: float = 0.0,

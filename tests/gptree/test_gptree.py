@@ -79,9 +79,10 @@ def test_splits_on_the_question_that_separates_the_classes(
     assert model.tree_.to_frame(list(model.classes_)).loc[0, "n_samples"] == 8
 
 
-def test_the_defaults_are_0_2s() -> None:
+def test_the_defaults() -> None:
     model = GPTree()
     assert (model.max_depth, model.min_samples_leaf, model.max_choices) == (None, 1, 3)
+    assert model.routing == "soft"
     assert (model.beta, model.random_state) == (None, 42)
     assert model.insights and model.answerer == "jev"
 
@@ -421,3 +422,73 @@ def test_node_examples_do_not_depend_on_other_draws() -> None:
         return prompts[0].split("Examples at this node")[1]
 
     assert root_examples(insights=False) == root_examples(insights=True)
+
+
+def test_soft_routing_with_certain_answers_gives_the_paths_scores(
+    fakes: tuple[FakeLLM, FakeLLM],
+) -> None:
+    model = tree(max_depth=3, routing="path").fit(FOUNDERS, LABELS)
+    path = model.predict_proba(["an engineer in Berlin", "a poet", "a lawyer"])
+    model.routing = "soft"
+    soft = model.predict_proba(["an engineer in Berlin", "a poet", "a lawyer"])
+    assert np.allclose(path, soft)
+
+
+def test_soft_routing_weights_each_leaf_by_the_probability_of_reaching_it() -> None:
+    def judge(sample: str, question: Question) -> float:
+        if sample == "a probe":
+            return 0.3
+        hit = (
+            "engineer" in sample if "engineer" in question.text else "lawyer" in sample
+        )
+        return 0.9 if hit else 0.1
+
+    with fake_llms(
+        writer=FakeLLM(generate=write), judge=FakeLLM(answer=judge, kind="decision")
+    ):
+        model = tree(max_depth=1, routing="path").fit(FOUNDERS, LABELS)
+        root = model.tree_.nodes[0]
+        yes, no = (model.tree_.proba(root.children[b]) for b in ("YES", "NO"))
+        path = model.predict_proba(["a probe"])[0]
+        model.routing = "soft"
+        soft = model.predict_proba(["a probe"])[0]
+    assert np.allclose(path, no)  # a probability of .3 follows the NO branch
+    assert np.allclose(soft, 0.3 * yes + 0.7 * no)
+
+
+def test_soft_routing_asks_a_decision_model_every_question_in_one_call() -> None:
+    both = [
+        "hit" if "engineer" in f or "lawyer" in f else "miss" for f in FOUNDERS
+    ]  # needs both questions
+    judge = FakeLLM(answer=lambda s, q: float(answer(s, q) == "YES"), kind="decision")
+    with fake_llms(writer=FakeLLM(generate=write), judge=judge):
+        model = tree(max_depth=3, routing="soft").fit(FOUNDERS, both)
+        asked = {n.question.text for n in model.tree_.nodes if n.question is not None}
+        before = len(judge.calls)
+        model.predict_proba(["a poet", "a sculptor"])
+    new = judge.calls[before:]
+    assert len(asked) > 1 and len(new) == 2
+    assert all(set(c.questions) == asked for c in new)
+
+
+def test_soft_routing_sends_an_unanswered_sample_the_default_way() -> None:
+    def judge(sample: str, question: Question) -> str | None:
+        return None if sample == "a probe" else answer(sample, question)
+
+    with fake_llms(writer=FakeLLM(generate=write), judge=FakeLLM(answer=judge)):
+        model = tree(max_depth=1, routing="soft").fit(FOUNDERS, LABELS)
+        root = model.tree_.nodes[0]
+        default = model.tree_.proba(root.children[root.default or ""])
+        assert np.allclose(model.predict_proba(["a probe"])[0], default)
+
+
+def test_an_unknown_routing_fails_before_any_call(
+    fakes: tuple[FakeLLM, FakeLLM],
+) -> None:
+    writer, judge = fakes
+    model = tree(routing="leaves")  # pyright: ignore[reportArgumentType]  # unknown on purpose
+    with pytest.raises(
+        ValueError, match=r"routing must be one of \('path', 'soft'\), got 'leaves'\."
+    ):
+        model.fit(FOUNDERS, LABELS)
+    assert writer.n_calls == judge.n_calls == 0

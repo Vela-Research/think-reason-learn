@@ -7,8 +7,9 @@ At each node the generator writes candidate questions from class-balanced
 examples, the path so far and insights about each class; the answerer answers
 them for the node's samples; and the question that most decreases impurity
 splits the node. Nodes of one level grow concurrently. As in 0.2 the tree grows
-until its leaves are pure and each leaf predicts its most common class; the
-paper's tree is ``max_depth=18, min_samples_leaf=0.005, max_choices=2, beta=0.5``.
+until its leaves are pure. A sample's class probabilities are the leaves' class
+shares weighted by its probability of reaching each leaf. The paper's tree is
+``max_depth=18, min_samples_leaf=0.005, max_choices=2, beta=0.5, routing="path"``.
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ import logging
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Final
+from typing import Final, Literal
 
 import graphviz
 import numpy as np
@@ -78,6 +79,9 @@ from ._tree import Node, Tree
 
 logger = logging.getLogger(__name__)
 
+type Routing = Literal["path", "soft"]
+ROUTINGS: Final[tuple[Routing, ...]] = ("path", "soft")
+
 _MAX_INSIGHT_BATCHES: Final = 4
 """Insight batches per class.
 
@@ -120,7 +124,16 @@ class GPTree(TRLClassifier):
         beta: ``None`` (0.2's): each leaf predicts its most likely class. A
             number, for two classes: leaves are called positive above the
             share of positives that maximises F-beta on the training samples,
-            as the paper does with 0.5.
+            as the paper does with 0.5. The share is chosen among the leaves'
+            shares, which ``"soft"`` scores fall between.
+        routing: How a sample is scored. ``"soft"`` (the default): its class
+            probabilities are every leaf's class shares, weighted by its
+            probability of reaching the leaf from the answerer's probabilities,
+            so it answers every question of the tree, many in one call with a
+            decision model such as Jev. ``"path"`` (0.2's): it follows the one
+            path its answers choose, one question per level. An answerer that
+            gives only yes or no scores as ``"path"`` does, with more questions.
+            ``apply`` always follows one path.
         random_state: Seed for the examples shown.
         verbose: Show progress when above 0.
     """
@@ -150,6 +163,7 @@ class GPTree(TRLClassifier):
         insight_batch_size: int = 250,
         pos_label: str | int | None = None,
         beta: float | None = None,
+        routing: Routing = "soft",
         random_state: int | None = 42,
         verbose: int = 0,
     ) -> None:
@@ -175,6 +189,7 @@ class GPTree(TRLClassifier):
         self.insight_batch_size = insight_batch_size
         self.pos_label = pos_label
         self.beta = beta
+        self.routing = routing
         self.random_state = random_state
         self.verbose = verbose
 
@@ -256,11 +271,17 @@ class GPTree(TRLClassifier):
         return [*planned, estimate_answers(answerer, texts, questions, times=levels)]
 
     def _predict_plan(self, texts: list[str]) -> list[UsageRecord]:
-        """One question per level along each path, as often as in training."""
+        """One question per level along each path, as often as in training.
+
+        With ``routing="soft"``, every question of the tree about every sample.
+        """
         nodes = self.tree_.nodes
         asked = [node.question.text for node in nodes if node.question is not None]
         if not asked:
             return []
+        if self.routing == "soft":
+            answerer = self._models("answerer", "answer")
+            return [estimate_answers(answerer, texts, asked)]
         visits = sum(n.n_samples for n in nodes if not n.is_leaf) / nodes[0].n_samples
         question = round(sum(map(text_tokens, asked)) / len(asked))
         answerer = self._models("answerer", "answer")
@@ -310,6 +331,10 @@ class GPTree(TRLClassifier):
             raise ValueError(
                 f"criterion must be one of {CRITERIA}, got {self.criterion!r}."
             )
+        if self.routing not in ROUTINGS:
+            raise ValueError(
+                f"routing must be one of {ROUTINGS}, got {self.routing!r}."
+            )
 
     def _decide(self, proba: Proba) -> Labels:
         if self.threshold_ is None:
@@ -318,8 +343,53 @@ class GPTree(TRLClassifier):
         return binary_decision(proba, pos, self.threshold_)
 
     async def _apredict_proba(self, texts: list[str], session: LLMSession) -> Proba:
+        if self.routing == "soft":
+            return await self._soft_proba(texts, session)
         leaves = await self._route(texts, session)
         return np.stack([self.tree_.proba(int(leaf)) for leaf in leaves])
+
+    async def _soft_proba(self, texts: list[str], session: LLMSession) -> Proba:
+        """Every leaf's class shares, weighted by the probability of reaching it.
+
+        Each sample answers every question of the tree once.
+        """
+        answers: Sequence[Mapping[str, Answer | None]]
+        try:
+            answers = await self._tree_answers(texts, session)
+        except NoOutputError:
+            logger.warning("No answers to the tree; following its largest branches.")
+            answers = [{} for _ in texts]
+        reach = self._reach(answers)
+        leaves = [n.id for n in self.tree_.nodes if n.is_leaf]
+        return reach[:, leaves] @ np.stack([self.tree_.proba(k) for k in leaves])
+
+    async def _tree_answers(
+        self, texts: list[str], session: LLMSession
+    ) -> Sequence[Mapping[str, Answer | None]]:
+        """Each sample's answers to every question of the tree, keyed ``n<node id>``."""
+        asked = {f"n{n.id}": n.question for n in self.tree_.nodes if n.question}
+        if not asked:
+            return [{} for _ in texts]
+        return await session.answer(
+            self._models("answerer", "answer"), texts, asked, role="answerer"
+        )
+
+    def _reach(
+        self, answers: Sequence[Mapping[str, Answer | None]]
+    ) -> npt.NDArray[np.float64]:
+        """Each sample's probability of reaching each node."""
+        nodes = self.tree_.nodes
+        reach = np.zeros((len(answers), len(nodes)))
+        reach[:, 0] = 1.0
+        for node in nodes:  # a parent comes before its children
+            if node.question is None or node.default is None:
+                continue
+            for i, given in enumerate(answers):
+                if reach[i, node.id] > 0:
+                    answer = given.get(f"n{node.id}")
+                    for child, share in _branch_shares(node, answer):
+                        reach[i, child] += reach[i, node.id] * share
+        return reach
 
     async def _route(
         self, texts: list[str], session: LLMSession
@@ -745,6 +815,26 @@ def _sample_weights(
         counts = np.bincount(y, minlength=len(classes))
         return (len(y) / (len(classes) * np.maximum(counts, 1)))[y]
     return by_class(classes, class_weight, default=1.0, name="class_weight")[y]
+
+
+def _branch_shares(node: Node, answer: Answer | None) -> list[tuple[int, float]]:
+    """How a sample at ``node`` divides between its children.
+
+    By the answer's probability of each branch; any probability on a label without
+    a branch, and the whole of an unanswered sample, go the default way.
+    """
+    default = node.children[node.default or ""]
+    if answer is None:
+        return [(default, 1.0)]
+    shares = {
+        child: max(0.0, answer.probability(label))
+        for label, child in node.children.items()
+    }
+    total = sum(shares.values())
+    if total > 1.0:
+        return [(child, share / total) for child, share in shares.items()]
+    shares[default] += 1.0 - total
+    return list(shares.items())
 
 
 def _label(answer: Answer | None) -> str | None:

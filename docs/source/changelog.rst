@@ -3,6 +3,11 @@ Changelog
 
 Unreleased
 ----------
+- GPTree scores each sample with the answerer's probabilities (``routing="soft"``, the new default). Its class
+  probabilities are every leaf's class shares, weighted by its probability of reaching that leaf, so it answers every
+  question of the tree, many in one call with Jev. On 15 text datasets with Jev answering, a depth-3 tree had a mean
+  test AUC of .664 scored this way against .637 along one path, higher on 14 of the 15. ``routing="path"`` scores as
+  before, and a tree saved by an earlier version loads with ``routing="soft"``.
 - ``max_cost_usd`` no longer refuses a pass of answers that fits under it while other calls are in flight. Before
   sending a pass, the run compared its estimate with the cap less what was spent and what calls in flight held, so a
   writing call holding its worst case could stop a GPTree fit, with "Nothing was sent", well under the cap. The pass

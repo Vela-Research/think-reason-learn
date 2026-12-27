@@ -17,6 +17,7 @@ from pydantic import BaseModel
 from sklearn.exceptions import NotFittedError
 
 from think_reason_learn import testing
+from think_reason_learn.core._combine import best_threshold
 from think_reason_learn.core._sklearn import check_constructor, clone_estimator
 from think_reason_learn.exceptions import DataError, ProviderAuthError
 from think_reason_learn.llm import Endpoint, LLMSession, Usage, resolve_models
@@ -224,9 +225,40 @@ def test_supervisor_boost_adds_to_the_pick_and_keeps_stop() -> None:
     )
 
 
-def test_the_defaults_are_0_2s() -> None:
+def test_the_defaults_are_0_2s_but_for_the_threshold() -> None:
     model = VerifiableRL()
-    assert (model.threshold, model.llm_bias, model.random_state) == (0.3, 0.05, 42)
+    assert (model.llm_bias, model.random_state) == (0.05, 42)
+    tuning = (model.threshold, model.beta, model.threshold_metric)
+    assert tuning == (None, 0.5, "f_beta") and not model.resample_threshold
+
+
+def test_the_threshold_is_tuned_by_default_and_a_number_fixes_it() -> None:
+    tuned, fixed = fast().fit(X, Y), fast(threshold=0.3).fit(X, Y)
+    scores, hit = tuned.predict_proba(X)[:, 0], Y == "hit"  # "hit" sorts first
+    assert tuned.threshold_ == best_threshold(scores, hit, 0.5)
+    assert fixed.threshold_ == 0.3
+    balanced = fast(threshold_metric="balanced_accuracy").fit(X, Y)
+    assert balanced.threshold_ == best_threshold(scores, hit, 0.5, "balanced_accuracy")
+
+
+def test_a_resampled_threshold_repeats_with_the_seed() -> None:
+    first, again = (fast(resample_threshold=True).fit(X, Y) for _ in range(2))
+    scores = first.predict_proba(X)[:, 0]
+    assert first.threshold_ == again.threshold_
+    assert scores.min() <= first.threshold_ <= scores.max()
+    assert fast(threshold=0.3, resample_threshold=True).fit(X, Y).threshold_ == 0.3
+
+
+def test_an_unknown_threshold_metric_fails_before_training() -> None:
+    for metric in ("f1", "Balanced_accuracy"):
+        model = fast(threshold_metric=metric)  # pyright: ignore[reportArgumentType]  # misspelt on purpose
+        wrong = (
+            r"threshold_metric must be one of \('f_beta', 'balanced_accuracy'\), "
+            rf"got '{metric}'\."
+        )
+        with pytest.raises(ValueError, match=wrong):
+            model.fit(X, Y)
+        assert not hasattr(model, "classifier_")
 
 
 def test_supervisor_sees_only_revealed_slots() -> None:

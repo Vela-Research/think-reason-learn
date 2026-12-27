@@ -1,8 +1,10 @@
-"""Turning answers into a decision: logistic combiners and F-beta thresholds.
+"""Turning answers into a decision: logistic combiners and tuned thresholds.
 
-Shared by every model that weighs answers. Thresholds are tuned on out-of-fold
-scores, so they carry over to new data; with too few samples of a class for
-folds they are tuned on the fitted rows, which can be optimistic.
+Shared by every model that weighs answers. Thresholds are tuned for F-beta on
+out-of-fold scores, so they carry over to new data; with too few samples of a
+class for folds they are tuned on the fitted rows, which can be optimistic.
+VerifiableRL can also tune its threshold for balanced accuracy, and over
+resamples.
 """
 
 from __future__ import annotations
@@ -11,7 +13,7 @@ import asyncio
 import logging
 from dataclasses import dataclass
 from functools import partial
-from typing import Final, NotRequired, TypedDict
+from typing import Final, Literal, NotRequired, TypedDict
 
 import numpy as np
 import numpy.typing as npt
@@ -33,6 +35,14 @@ from think_reason_learn.core._sklearn import (
 
 logger = logging.getLogger(__name__)
 
+type ThresholdMetric = Literal["f_beta", "balanced_accuracy"]
+"""What a tuned threshold is chosen for."""
+
+THRESHOLD_METRICS: Final = ("f_beta", "balanced_accuracy")
+
+RESAMPLES: Final = 60
+"""Bootstrap resamples behind a resampled threshold. More barely change the result."""
+
 
 def fbeta(tp: Floats, fp: Floats, fn: Floats, beta: float) -> Floats:
     """F-beta from counts, 0 where undefined."""
@@ -43,9 +53,19 @@ def fbeta(tp: Floats, fp: Floats, fn: Floats, beta: float) -> Floats:
     )
 
 
-def best_threshold(scores: Floats, y: Bools, beta: float) -> float:
-    """The score threshold with the best F-beta for ``y``.
+def balanced_accuracy(tp: Floats, fp: Floats, fn: Floats, tn: Floats) -> Floats:
+    """The mean of recall and specificity from counts, each 0 where undefined."""
+    recall = np.divide(tp, tp + fn, out=np.zeros_like(tp), where=tp + fn > 0)
+    specificity = np.divide(tn, tn + fp, out=np.zeros_like(tn), where=tn + fp > 0)
+    return (recall + specificity) / 2
 
+
+def best_threshold(
+    scores: Floats, y: Bools, beta: float, metric: ThresholdMetric = "f_beta"
+) -> float:
+    """The score threshold with the best ``metric`` for ``y``.
+
+    ``metric`` is F-beta, or balanced accuracy, which does not use ``beta``.
     Each distinct score is tried as a cut (positive at or above it); of equally
     good cuts the lowest wins. The threshold sits midway between the best cut
     and the next lower score seen.
@@ -54,11 +74,42 @@ def best_threshold(scores: Floats, y: Bools, beta: float) -> float:
     positives, negatives = np.sort(scores[y]), np.sort(scores[~y])
     tp = (len(positives) - np.searchsorted(positives, cuts)).astype(float)
     fp = (len(negatives) - np.searchsorted(negatives, cuts)).astype(float)
-    best = int(np.argmax(fbeta(tp, fp, len(positives) - tp, beta)))
+    fn, tn = len(positives) - tp, len(negatives) - fp
+    quality = (
+        balanced_accuracy(tp, fp, fn, tn)
+        if metric == "balanced_accuracy"
+        else fbeta(tp, fp, fn, beta)
+    )
+    best = int(np.argmax(quality))
     # Midway to the next lower score, so new samples just under a training
     # score are not flipped by a knife-edge threshold.
     below = cuts[best - 1] if best > 0 else cuts[best]
     return float((cuts[best] + below) / 2)
+
+
+def resampled_threshold(
+    scores: Floats,
+    y: Bools,
+    beta: float,
+    metric: ThresholdMetric,
+    rng: np.random.Generator,
+) -> float:
+    """A threshold chosen over ``RESAMPLES`` bootstrap resamples of the samples.
+
+    ``best_threshold`` is found on each resample. The threshold returned calls
+    positive the share of the samples that those thresholds call on average, so
+    it moves less from one training set to the next than the best threshold of
+    the samples themselves. A resample with one class is skipped.
+    """
+    shares: list[float] = []
+    for _ in range(RESAMPLES):
+        drawn = rng.integers(0, len(y), len(y))
+        if 0 < y[drawn].sum() < len(drawn):
+            threshold = best_threshold(scores[drawn], y[drawn], beta, metric)
+            shares.append(float((scores >= threshold).mean()))
+    if not shares:
+        return best_threshold(scores, y, beta, metric)
+    return float(np.quantile(scores, 1 - np.mean(shares)))
 
 
 @dataclass(frozen=True, slots=True)

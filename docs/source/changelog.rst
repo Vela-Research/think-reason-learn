@@ -3,6 +3,19 @@ Changelog
 
 Unreleased
 ----------
+- GPTree scores each sample with the answerer's probabilities (``routing="soft"``, the new default). Its class
+  probabilities are every leaf's class shares, weighted by its probability of reaching that leaf, so it answers every
+  question of the tree, many in one call with Jev. On 15 text datasets with Jev answering, a depth-3 tree had a mean
+  test AUC of .664 scored this way against .637 along one path, higher on 14 of the 15. ``routing="path"`` scores as
+  before, and a tree saved by an earlier version loads with ``routing="soft"``.
+- GPTree picks its depth on held-out samples (``validation_fraction=0.2``, the new default). It grows on four fifths
+  of each class, keeps the depth that ranks the other fifth best, and recounts its leaves on every sample, which answer
+  every question of the tree once more. On the 15 datasets with depth 7 at most, the depth picked ranged from 4 to 7
+  and the trees asked 34 questions a sample on average instead of 49, at the same mean test AUC (.692).
+  ``validation_fraction=None`` grows on every sample, as before.
+- GPTree grows to depth 7 at most by default, where it had no limit. On the 15 datasets, with the depth picked on
+  held-out samples, a limit of 7 had a mean test AUC of .692 against .680 for 5, higher on 9 and lower on 1. Scoring
+  with probabilities asks up to 127 questions a sample at depth 7. ``max_depth=None`` removes the limit, as before.
 - ``max_cost_usd`` no longer refuses a pass of answers that fits under it while other calls are in flight. Before
   sending a pass, the run compared its estimate with the cap less what was spent and what calls in flight held, so a
   writing call holding its worst case could stop a GPTree fit, with "Nothing was sent", well under the cap. The pass
